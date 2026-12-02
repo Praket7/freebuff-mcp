@@ -2,7 +2,6 @@
 
 ![Freebuff MCP connects an MCP app to Freebuff on your computer](docs/media/freebuff_mcp_overview.svg)
 
-Watch the [short video](docs/media/freebuff-mcp-explainer.mp4) to see the path from request to finished work.
 
 Freebuff MCP lets Codex, Claude Code, plus other MCP apps work with Freebuff Desktop plus its command line app on your computer. It can find projects, read threads, send a request, show progress, read ordinary project files, plus stop work when the app asks.
 
