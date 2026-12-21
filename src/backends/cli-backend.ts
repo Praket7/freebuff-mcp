@@ -92,8 +92,8 @@ export class CliBackend implements FreebuffBackend {
       canSendMessage: this.authVerified,
       canStop: this.authVerified,
       canResume: false,
-      canSetModel: this.authVerified,
-      canSetReasoning: this.authVerified,
+      canSetModel: false,
+      canSetReasoning: false,
       canListAttachments: false,
       notes: [
         `Freebuff CLI found (${path.basename(cli)}); PTY fallback available.`,
@@ -311,26 +311,15 @@ export class CliBackend implements FreebuffBackend {
     );
   }
 
-  /**
-   * Model and reasoning effort are set through the harness slash commands, the
-   * same mechanism `resume` uses. These are advertised via `canSetModel` /
-   * `canSetReasoning`, so they must exist rather than being claimed.
-   */
-  async setModel(session: BackendSession, model: string, _harnessId = 'codebuff'): Promise<unknown> {
+  // The Freebuff CLI opens interactive pickers for these commands. A PTY
+  // write cannot verify a selection, so do not claim a setting was applied.
+  async setModel(_session: BackendSession, model: string, _harnessId = 'codebuff'): Promise<never> {
     if (!model || model.length > 200) throw new BridgeError(ErrorCodes.INVALID_INPUT, 'Invalid model.');
-    let snapshot;
-    try { snapshot = await this.manager.send(session.id, `/model ${model}`, session.cwd, session.backendSessionId); } catch (error) { this.invalidateAuthorizationOnAuthError(error); throw error; }
-    if (snapshot.exited) throw new BridgeError(ErrorCodes.BACKEND_UNAVAILABLE, 'The Freebuff CLI exited before the model could be set.');
-    this.authVerified = true;
-    return redact({ model, output: snapshot.output.slice(-4_000) });
+    throw new BridgeError(ErrorCodes.BACKEND_UNAVAILABLE, 'The CLI model picker cannot be controlled reliably by the bridge.', 'Select the model in Freebuff or use an authorized Desktop session.');
   }
 
-  async setReasoning(session: BackendSession, effort: string | null): Promise<unknown> {
-    let snapshot;
-    try { snapshot = await this.manager.send(session.id, `/reasoning ${effort ?? ''}`.trimEnd(), session.cwd, session.backendSessionId); } catch (error) { this.invalidateAuthorizationOnAuthError(error); throw error; }
-    if (snapshot.exited) throw new BridgeError(ErrorCodes.BACKEND_UNAVAILABLE, 'The Freebuff CLI exited before the reasoning effort could be set.');
-    this.authVerified = true;
-    return redact({ effort, output: snapshot.output.slice(-4_000) });
+  async setReasoning(_session: BackendSession, _effort: string | null): Promise<never> {
+    throw new BridgeError(ErrorCodes.BACKEND_UNAVAILABLE, 'The CLI reasoning picker cannot be controlled reliably by the bridge.', 'Select reasoning effort in Freebuff or use an authorized Desktop session.');
   }
 
   /** Conversation id -> project root that owns it, so reads route to the right chat store. */

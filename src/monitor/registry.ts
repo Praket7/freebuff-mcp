@@ -49,10 +49,10 @@ function parseInstance(raw: string): MonitorInstanceRecord | undefined {
   try { value = JSON.parse(raw); } catch { return undefined; }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const record = value as Partial<MonitorInstanceRecord>;
-  if (typeof record.instanceId !== 'string' || !record.instanceId) return undefined;
+  if (typeof record.instanceId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(record.instanceId)) return undefined;
   if (typeof record.pid !== 'number' || !Number.isInteger(record.pid) || record.pid <= 0) return undefined;
   if (typeof record.url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(record.url)) return undefined;
-  if (typeof record.token !== 'string' || !record.token) return undefined;
+  if (typeof record.token !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(record.token)) return undefined;
   if (typeof record.startedAt !== 'string' || Number.isNaN(Date.parse(record.startedAt))) return undefined;
   return {
     instanceId: record.instanceId,
@@ -68,11 +68,17 @@ function parseInstance(raw: string): MonitorInstanceRecord | undefined {
 
 /** Atomically write one instance record with owner-only permissions. */
 export async function writeMonitorInstance(dir: string, record: MonitorInstanceRecord): Promise<string> {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(record.instanceId)) throw new Error('Invalid monitor instance id');
   await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32') await fs.chmod(dir, 0o700).catch(() => undefined);
+  if (process.platform !== 'win32') {
+    const stat = await fs.lstat(dir);
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) {
+      throw new Error('Monitor registry must be a private directory owned by the current user');
+    }
+  }
   const finalPath = path.join(dir, `${record.instanceId}.json`);
   const tempPath = path.join(dir, `.${record.instanceId}.${record.pid}.${randomBytes(6).toString('hex')}.tmp`);
-  await fs.writeFile(tempPath, JSON.stringify(record), { encoding: 'utf8', mode: 0o600 });
+  await fs.writeFile(tempPath, JSON.stringify(record), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   if (process.platform !== 'win32') await fs.chmod(tempPath, 0o600).catch(() => undefined);
   await fs.rename(tempPath, finalPath);
   return finalPath;
@@ -89,7 +95,7 @@ export function removeMonitorInstanceSync(filePath: string): void {
 }
 
 /**
- * Read all instance files, prune dead or invalid ones automatically, and return
+ * Read instance files, prune dead ones, and return
  * live records sorted newest first.
  */
 export async function listMonitorInstances(dir: string = monitorRegistryDir()): Promise<MonitorInstanceRecord[]> {
@@ -104,10 +110,20 @@ export async function listMonitorInstances(dir: string = monitorRegistryDir()): 
     if (!name.endsWith('.json')) continue;
     const filePath = path.join(dir, name);
     let raw: string;
-    try { raw = await fs.readFile(filePath, 'utf8'); } catch { continue; }
+    let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+    try {
+      const { constants } = await import('node:fs');
+      handle = await fs.open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > 16_384) continue;
+      if (process.platform !== 'win32' && (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)) continue;
+      raw = await handle.readFile('utf8');
+    } catch { continue; } finally { await handle?.close().catch(() => undefined); }
     const record = parseInstance(raw);
-    if (!record || !isPidAlive(record.pid)) {
-      await removeMonitorInstance(filePath);
+    // Never delete an untrusted file merely because its contents are invalid.
+    if (!record || name !== `${record.instanceId}.json`) continue;
+    if (!isPidAlive(record.pid)) {
+      if (name === `${record.instanceId}.json`) await removeMonitorInstance(filePath);
       continue;
     }
     live.push(record);

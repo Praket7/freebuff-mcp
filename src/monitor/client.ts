@@ -21,7 +21,7 @@ Options:
   --thread <id>       Show only events for one thread
   --after <seq>       Start streaming after a sequence number
   --json              Print one redacted JSON event per line (NDJSON)
-  --no-thinking       Hide live thinking/reasoning output (shown by default)
+  --no-thinking       Hide reasoning output (reasoning is never collected from CLI)
   --verbose           Show full tool/command outputs instead of compact previews
   --compact           Single-line log style instead of the grouped rich view
   --no-color          Disable ANSI colors
@@ -68,7 +68,7 @@ export function parseMonitorArgs(args: string[], env: NodeJS.ProcessEnv = proces
     help: false,
     json: false,
     color: shouldUseColor(env, isTTY),
-    thinking: true,
+    thinking: false,
     verbose: false,
     compact: false,
     afterSequence: 0,
@@ -153,6 +153,7 @@ async function fetchJson(instance: MonitorInstanceRecord, pathname: string, sign
   try {
     const response = await fetch(`${instance.url}${pathname}`, {
       headers: { Authorization: `Bearer ${instance.token}`, Accept: 'application/json' },
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!response.ok) throw new Error(`monitor ${pathname} returned ${response.status}`);
@@ -191,7 +192,7 @@ async function streamEvents(
 
   let shutdown = false;
   try {
-    const response = await fetch(url, { headers, signal: controller.signal });
+    const response = await fetch(url, { headers, signal: controller.signal, redirect: 'error' });
     if (!response.ok || !response.body) return { shutdown: false };
     const reader = response.body.getReader();
     const decoder = new TextDecoder();

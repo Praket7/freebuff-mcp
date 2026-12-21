@@ -169,7 +169,7 @@ test('registry: write, list, sanitize, select, and prune stale PIDs', async () =
     const gone = await deadPid();
     assert.equal(isPidAlive(gone), false);
     const staleFile = path.join(dir, 'stale.json');
-    await fs.writeFile(staleFile, JSON.stringify({ ...record, instanceId: 'stale', pid: gone }));
+    await fs.writeFile(staleFile, JSON.stringify({ ...record, instanceId: 'stale', pid: gone }), { mode: 0o600 });
     const afterPrune = await listMonitorInstances(dir);
     assert.equal(afterPrune.some((item) => item.instanceId === 'stale'), false);
     await assert.rejects(fs.access(staleFile));
@@ -509,7 +509,7 @@ test('cli chat streamer: incrementally streams user prompt, assistant text, tool
   const formattedUser = formatEventLine(makeEvent({ type: 'turn_started', message: String(events[0]!.message), metadata: { role: 'user' } }), { color: false });
   assert.match(formattedUser, /\[user\] Fix bug/);
 
-  // Poll 1: reasoning (must be skipped), partial assistant text, tool started, command started.
+  // Poll 1: skip reasoning and incomplete text, while reporting tool activity.
   streamer.ingest([
     { id: 'u-old', variant: 'user', content: 'old prompt' },
     { id: 'a-old', variant: 'ai', blocks: [{ type: 'text', textType: 'text', content: 'old reply' }] },
@@ -528,7 +528,7 @@ test('cli chat streamer: incrementally streams user prompt, assistant text, tool
   ]);
 
   assert.equal(events.some((e) => String(e.message ?? '').includes('chain of thought')), false, 'hidden reasoning must never stream');
-  assert.ok(events.some((e) => e.type === 'assistant_delta' && e.message === 'Checking the repo...'));
+  assert.equal(events.some((e) => e.type === 'assistant_delta'), false);
   assert.ok(events.some((e) => e.type === 'tool_started' && e.tool === 'write_file' && Array.isArray(e.files) && (e.files as string[]).includes('src/demo.ts')));
   assert.ok(events.some((e) => e.type === 'command_started' && e.command === 'pnpm test' && e.phase === 'running_tests'));
 
@@ -552,7 +552,7 @@ test('cli chat streamer: incrementally streams user prompt, assistant text, tool
   ]);
 
   const added = events.slice(beforeCount);
-  assert.ok(added.some((e) => e.type === 'assistant_delta' && e.message === ' Done!'));
+  assert.ok(added.some((e) => e.type === 'assistant_message' && e.message === 'Checking the repo... Done!'));
   assert.ok(added.some((e) => e.type === 'file_changed' && Array.isArray(e.files) && (e.files as string[]).includes('src/demo.ts')));
   assert.ok(added.some((e) => e.type === 'tool_finished' && e.tool === 'write_file'));
   assert.ok(added.some((e) => e.type === 'command_finished' && e.command === 'pnpm test' && e.phase === 'running_tests' && !String(e.message).includes('sk-123456789')));

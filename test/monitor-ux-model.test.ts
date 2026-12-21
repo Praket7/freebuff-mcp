@@ -32,56 +32,16 @@ function toolContext() {
 
 // --- Feature 1: live thinking streaming ---
 
-test('CliChatStreamer streams redacted thinking chunks in metadata without message or assistant text tracking', () => {
+test('CliChatStreamer never emits private reasoning and still streams visible replies', () => {
   const events: BackendEventInput[] = [];
   const streamer = new CliChatStreamer('thread-live', (event) => { events.push(event); });
-
-  streamer.ingest([{
-    id: 'a1',
-    variant: 'ai',
-    blocks: [{ type: 'text', textType: 'reasoning', content: 'First part password=hunter2 Bearer abcdef1234567890' }],
-  }]);
-
-  assert.equal(events.length, 1, 'one thinking chunk emitted');
-  const first = events[0]!;
-  assert.equal(first.type, 'phase');
-  assert.equal(first.phase, 'planning');
-  assert.equal(first.message, undefined, 'event.message stays undefined so old expectations stay green');
-  const metadata = first.metadata as { role?: string; thinking?: string; blockKey?: string };
-  assert.equal(metadata.role, 'thinking');
-  assert.equal(typeof metadata.thinking, 'string');
-  assert.ok(metadata.thinking!.includes('First part'));
-  assert.equal(metadata.thinking!.includes('hunter2'), false, 'thinking text is redacted');
-  assert.ok(metadata.blockKey);
-
-  // Incremental: only the new suffix is streamed on the next poll.
-  streamer.ingest([{
-    id: 'a1',
-    variant: 'ai',
-    blocks: [{ type: 'text', textType: 'reasoning', content: 'First part password=hunter2 Bearer abcdef1234567890 second part' }],
-  }]);
-  assert.equal(events.length, 2, 'second delta emitted');
-  const second = events[1]!;
-  assert.equal(second.message, undefined);
-  assert.equal((second.metadata as { thinking?: string }).thinking, ' second part');
-
-  // Reasoning is never recorded as visible assistant text.
-  assert.equal(streamer.hasEmittedAssistantText('First part password=hunter2 Bearer abcdef1234567890 second part'), false);
-
-  // Visible assistant text is still tracked and emitted.
-  streamer.ingest([{
-    id: 'a1',
-    variant: 'ai',
-    blocks: [
-      { type: 'text', textType: 'reasoning', content: 'First part password=hunter2 Bearer abcdef1234567890 second part' },
-      { type: 'text', content: 'Visible answer' },
-    ],
-  }]);
-  const visible = events.find((event) => event.type === 'assistant_delta');
-  assert.ok(visible, 'visible assistant delta emitted');
-  assert.equal(visible!.message, 'Visible answer');
-  assert.equal(events.filter((event) => (event.metadata as { role?: string } | undefined)?.role === 'thinking').length, 2, 'no duplicate thinking event');
-  assert.equal(streamer.hasEmittedAssistantText('Visible answer'), true);
+  streamer.ingest([{ id: 'a1', variant: 'ai', blocks: [
+    { type: 'text', textType: 'reasoning', content: 'private reasoning' },
+    { type: 'text', content: 'Visible answer' },
+  ] }]);
+  assert.equal(events.length, 1);
+  assert.equal(events[0]?.message, 'Visible answer');
+  assert.doesNotMatch(JSON.stringify(events), /private reasoning/);
 });
 
 // --- Feature 2: upgraded terminal UI ---
@@ -209,7 +169,7 @@ test('MonitorRenderer emits no ANSI codes when color is disabled', () => {
 
 test('parseMonitorArgs accepts --no-thinking, --verbose, and --compact', () => {
   const defaults = parseMonitorArgs([], {}, false).options!;
-  assert.equal(defaults.thinking, true);
+  assert.equal(defaults.thinking, false);
   assert.equal(defaults.verbose, false);
   assert.equal(defaults.compact, false);
 

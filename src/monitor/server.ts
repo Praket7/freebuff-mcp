@@ -37,12 +37,12 @@ interface SseClient {
   cleanup: () => void;
 }
 
-/** The monitor server is disabled only when explicitly turned off. */
+/** The monitor server is opt-in because it exposes local session activity. */
 export function isMonitorEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env.FREEBUFF_MCP_MONITOR;
-  if (raw === undefined) return true;
+  if (raw === undefined) return /^(1|true|serve|startup|turn|session|run)$/i.test(env.FREEBUFF_MCP_AUTO_MONITOR?.trim() ?? '') && !env.CI && env.NODE_ENV !== 'test';
   const value = raw.trim().toLowerCase();
-  return value !== '0' && value !== 'false';
+  return value === '1' || value === 'true';
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -149,7 +149,13 @@ export class MonitorServer {
       url: this.url,
       token: this.token,
     };
-    if (this.registerInstance) this.instanceFile = await writeMonitorInstance(this.registryDir, record);
+    if (this.registerInstance) {
+      try { this.instanceFile = await writeMonitorInstance(this.registryDir, record); }
+      catch (error) {
+        await new Promise<void>((resolve) => this.server.close(() => resolve()));
+        throw error;
+      }
+    }
   }
 
   private authorized(req: IncomingMessage): boolean {

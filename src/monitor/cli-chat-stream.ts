@@ -84,10 +84,8 @@ function phaseForTool(toolName: string, command?: string): BridgePhase {
  * assistant text, tool calls, commands, file changes, test runs, and outputs)
  * from `chat-messages.json` into the bridge's `EventStore` while a turn runs.
  *
- * Reasoning blocks (`textType === 'reasoning'`) stream incrementally as
- * `phase` events carrying `metadata: { role: 'thinking', thinking }` so the
- * monitor can render them as live thinking without touching visible assistant
- * text tracking. Every emitted string passes through `redactString()`.
+ * Reasoning blocks are excluded from shared events. Visible text is redacted
+ * before emission.
  */
 export class CliChatStreamer {
   private readonly emittedUserIds = new Set<string>();
@@ -212,8 +210,11 @@ export class CliChatStreamer {
 
       if (msg.variant !== 'ai' && msg.role !== 'assistant') continue;
 
+      // Redact complete visible text together. A credential can be split
+      // across successive snapshots while a message is still being written.
+      const textComplete = msg.isComplete !== false;
       // Top-level assistant content (when present outside blocks).
-      if (typeof msg.content === 'string' && msg.content.length > 0) {
+      if (textComplete && typeof msg.content === 'string' && msg.content.length > 0) {
         const key = `${msgKey}:content`;
         const prev = this.textOffsets.get(key) ?? 0;
         if (msg.content.length > prev) {
@@ -236,24 +237,8 @@ export class CliChatStreamer {
         const bKey = `${msgKey}:b${bIndex}`;
 
         if (block.type === 'text') {
-          if (block.textType === 'reasoning') {
-            const content = typeof block.content === 'string' ? block.content : '';
-            const prev = this.textOffsets.get(bKey) ?? 0;
-            if (content.length > prev) {
-              const delta = redactString(content.slice(prev));
-              this.textOffsets.set(bKey, content.length);
-              if (delta.trim()) {
-                // Do not call rememberAssistantText: hasEmittedAssistantText()
-                // must track only visible assistant replies.
-                this.emit({
-                  type: 'phase',
-                  phase: 'planning',
-                  metadata: { role: 'thinking', thinking: delta.slice(0, MAX_TEXT_CHUNK), blockKey: bKey },
-                });
-              }
-            }
-            continue;
-          }
+          // Private reasoning never enters the shared event store.
+          if (block.textType === 'reasoning' || !textComplete) continue;
           const content = typeof block.content === 'string' ? block.content : '';
           const prev = this.textOffsets.get(bKey) ?? 0;
           if (content.length > prev) {
@@ -379,6 +364,7 @@ export class CliChatStreamer {
       const msgFile = path.join(dir, 'chat-messages.json');
       const stat = await fs.stat(msgFile).catch(() => null);
       if (!stat) return;
+      if (stat.size > 16 * 1024 * 1024) return;
       if (!seedOnly && stat.mtimeMs === this.lastMtimeMs && stat.size === this.lastSize) return;
       const raw = await fs.readFile(msgFile, 'utf8').catch(() => '');
       if (!raw) return;

@@ -254,7 +254,7 @@ export function formatConnectionBanner(info: ConnectionBannerInfo): string {
     lines.push('Sessions (0)');
   }
   const flagParts = [
-    `thinking ${flag(info.thinking, true)}`,
+    `thinking ${flag(info.thinking, false)}`,
     `verbose ${flag(info.verbose, false)}`,
     `compact ${flag(info.compact, false)}`,
   ];
@@ -262,8 +262,9 @@ export function formatConnectionBanner(info: ConnectionBannerInfo): string {
   if (info.filters?.threadId) flagParts.push(`thread ${info.filters.threadId}`);
   lines.push(`Flags: ${flagParts.join(' • ')}`);
 
+  for (let i = 0; i < lines.length; i++) lines[i] = cleanMessage(lines[i]!).replace(/\n/g, ' ');
   const maxLen = Math.max(...lines.map((line) => line.length));
-  const title = `─ freebuff-mcp monitor v${info.version ?? 'unknown'} `;
+  const title = cleanMessage(`─ freebuff-mcp monitor v${info.version ?? 'unknown'} `).replace(/\n/g, ' ');
   const innerWidth = Math.max(maxLen + 2, title.length + 2);
   const border = (text: string): string => paint(color, 'cyan', text);
   const out: string[] = [];
