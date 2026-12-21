@@ -49,6 +49,8 @@ The tools are grouped around the work you can do:
 - Stop work with `stop_turn` or `stop_thread`, resume with `resume_thread`, and request model or reasoning changes with `set_model` and `set_reasoning`. `get_freebuff_status` reports connection, authorization, and actions the bridge supports, including whether the selected backend can list attachment metadata. The older `freebuff_status` name remains available.
 - `search_history` remains available as a compatibility name for `search_threads`. `list_models` remains available as a compatibility name for `get_model_catalog_status`. Current Freebuff backends do not provide a standalone model catalog, so use `get_thread_settings` for the model reported on a thread. Freebuff still controls which models your account can use.
 
+`create_thread` (and its alias `start_thread`) also accepts an optional `model` (and optional `harnessId`) to select the model when the session opens. When `model` is omitted, `FREEBUFF_DEFAULT_MODEL` is used if it is set. The selected model is returned in the result, shown by `list_sessions`/`/sessions`, and streamed to the monitor as a `model_selected` connection event.
+
 The bridge keeps compatibility names for existing clients. New integrations should use `get_freebuff_status`, `get_project_file`, `create_thread`, `search_threads`, and `get_model_catalog_status` as the canonical names.
 
 MCP tool definitions include parameter descriptions and explicit read, write, repeatability, and external-system hints. Agent-run tools are marked as potentially destructive because Freebuff may edit files or run commands. A backend may omit settings it cannot report; the settings tool lists those fields as unavailable instead of guessing. Project creation and thread deletion are not exposed because the supported Freebuff interfaces do not provide verified operations for them.
@@ -84,9 +86,9 @@ freebuff-mcp monitor --list
 freebuff-mcp monitor
 ```
 
-The monitor finds live bridges through a private per-user registry. With no selector it picks the bridge for the current project, or the most recently started bridge. Use `--pid <pid>` or `--instance <id>` to pick a bridge, `--session <id>` or `--thread <id>` to filter events, and `--after <seq>` to start after a sequence number. `--json` prints one redacted JSON event per line. `--no-color` turns off colors. `--help` shows all options.
+The monitor finds live bridges through a private per-user registry. With no selector it picks the bridge for the current project, or the most recently started bridge. Use `--pid <pid>` or `--instance <id>` to pick a bridge, `--session <id>` or `--thread <id>` to filter events, and `--after <seq>` to start after a sequence number. `--json` prints one redacted JSON event per line (the connection banner stays on stderr). `--no-thinking` hides live thinking/reasoning output, which is shown by default. `--verbose` shows full tool and command output instead of compact previews. `--compact` uses a single-line log style instead of the grouped rich view. `--no-color` turns off colors. `--help` shows all options.
 
-The monitor shows assistant text, tool use, commands, test results, changed files, approval requests, turn endings, and errors. Raw terminal escape codes are removed. It reconnects on its own when the bridge restarts or drops the stream, and resumes from the last sequence. Press Ctrl+C to stop.
+The monitor shows a boxed connection header, then live thinking, assistant text, tool use, commands, test results, changed files, approval requests, turn endings, and errors. Consecutive thinking or assistant chunks share one section header, and each finished turn prints an elapsed-time and changed-file summary. Raw terminal escape codes are removed. It reconnects on its own when the bridge restarts or drops the stream, and resumes from the last sequence. Press Ctrl+C to stop.
 
 The monitor is safe by design:
 

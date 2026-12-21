@@ -84,8 +84,10 @@ function phaseForTool(toolName: string, command?: string): BridgePhase {
  * assistant text, tool calls, commands, file changes, test runs, and outputs)
  * from `chat-messages.json` into the bridge's `EventStore` while a turn runs.
  *
- * Hidden reasoning blocks (`textType === 'reasoning'`) are skipped, and every
- * emitted string passes through `redactString()`.
+ * Reasoning blocks (`textType === 'reasoning'`) stream incrementally as
+ * `phase` events carrying `metadata: { role: 'thinking', thinking }` so the
+ * monitor can render them as live thinking without touching visible assistant
+ * text tracking. Every emitted string passes through `redactString()`.
  */
 export class CliChatStreamer {
   private readonly emittedUserIds = new Set<string>();
@@ -234,7 +236,24 @@ export class CliChatStreamer {
         const bKey = `${msgKey}:b${bIndex}`;
 
         if (block.type === 'text') {
-          if (block.textType === 'reasoning') continue;
+          if (block.textType === 'reasoning') {
+            const content = typeof block.content === 'string' ? block.content : '';
+            const prev = this.textOffsets.get(bKey) ?? 0;
+            if (content.length > prev) {
+              const delta = redactString(content.slice(prev));
+              this.textOffsets.set(bKey, content.length);
+              if (delta.trim()) {
+                // Do not call rememberAssistantText: hasEmittedAssistantText()
+                // must track only visible assistant replies.
+                this.emit({
+                  type: 'phase',
+                  phase: 'planning',
+                  metadata: { role: 'thinking', thinking: delta.slice(0, MAX_TEXT_CHUNK), blockKey: bKey },
+                });
+              }
+            }
+            continue;
+          }
           const content = typeof block.content === 'string' ? block.content : '';
           const prev = this.textOffsets.get(bKey) ?? 0;
           if (content.length > prev) {

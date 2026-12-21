@@ -1,5 +1,5 @@
 import type { BridgeEvent } from '../bridge/types.js';
-import { formatEventLine, shouldUseColor } from './format.js';
+import { MonitorRenderer, formatConnectionBanner, formatEventLine, shouldUseColor } from './format.js';
 import {
   listMonitorInstances,
   sanitizeInstanceForDisplay,
@@ -21,6 +21,9 @@ Options:
   --thread <id>       Show only events for one thread
   --after <seq>       Start streaming after a sequence number
   --json              Print one redacted JSON event per line (NDJSON)
+  --no-thinking       Hide live thinking/reasoning output (shown by default)
+  --verbose           Show full tool/command outputs instead of compact previews
+  --compact           Single-line log style instead of the grouped rich view
   --no-color          Disable ANSI colors
   --help              Show this help
 
@@ -32,6 +35,12 @@ export interface MonitorOptions {
   help: boolean;
   json: boolean;
   color: boolean;
+  /** Live thinking/reasoning output. Shown unless explicitly disabled. */
+  thinking?: boolean;
+  /** Full tool/command output instead of compact previews. */
+  verbose?: boolean;
+  /** Single-line log style using formatEventLine. */
+  compact?: boolean;
   pid?: number;
   instanceId?: string;
   sessionId?: string;
@@ -59,6 +68,9 @@ export function parseMonitorArgs(args: string[], env: NodeJS.ProcessEnv = proces
     help: false,
     json: false,
     color: shouldUseColor(env, isTTY),
+    thinking: true,
+    verbose: false,
+    compact: false,
     afterSequence: 0,
   };
   for (let i = 0; i < args.length; i += 1) {
@@ -67,6 +79,10 @@ export function parseMonitorArgs(args: string[], env: NodeJS.ProcessEnv = proces
     if (raw === '--list') { options.list = true; continue; }
     if (raw === '--json') { options.json = true; continue; }
     if (raw === '--no-color') { options.color = false; continue; }
+    if (raw === '--no-thinking') { options.thinking = false; continue; }
+    if (raw === '--thinking') { options.thinking = true; continue; }
+    if (raw === '--verbose') { options.verbose = true; continue; }
+    if (raw === '--compact') { options.compact = true; continue; }
     const eq = raw.startsWith('--') ? raw.indexOf('=') : -1;
     const flag = eq >= 0 ? raw.slice(0, eq) : raw;
     const inline = eq >= 0 ? raw.slice(eq + 1) : undefined;
@@ -257,6 +273,14 @@ export async function followMonitor(options: MonitorOptions, io: MonitorIO): Pro
   let backoff = 500;
   const maxBackoff = 5_000;
   let waitingShown = false;
+  const thinkingEnabled = options.thinking !== false;
+  const verboseEnabled = options.verbose === true;
+  const compactEnabled = options.compact === true;
+  const renderer = new MonitorRenderer({
+    color: options.color === true && !options.json,
+    verbose: verboseEnabled,
+    thinking: thinkingEnabled,
+  });
 
   while (!signal?.aborted) {
     let instances: MonitorInstanceRecord[] = [];
@@ -300,18 +324,21 @@ export async function followMonitor(options: MonitorOptions, io: MonitorIO): Pro
     if (signal?.aborted) break;
 
     const statusOut = options.json ? io.stderr : io.stdout;
-    statusOut(`Connected to freebuff-mcp bridge ${String(health.instanceId ?? instance.instanceId)} (pid ${String(health.pid ?? instance.pid)}, ${String(health.mode ?? instance.mode)}, v${String(health.version ?? instance.version)})`);
-    statusOut(`Project: ${String(health.projectRoot ?? instance.projectRoot)}  URL: ${instance.url}`);
-    const sessionSummary = sessions
-      .map((entry) => {
-        const record = entry as { id?: unknown; state?: unknown; backendSessionId?: unknown };
-        const id = typeof record.id === 'string' ? record.id : '?';
-        const state = typeof record.state === 'string' ? record.state : '?';
-        const thread = typeof record.backendSessionId === 'string' ? ` thread ${record.backendSessionId}` : '';
-        return `${id} (${state}${thread})`;
-      })
-      .join(', ');
-    statusOut(`Sessions: ${sessions.length}${sessionSummary ? ` — ${sessionSummary}` : ''}`);
+    const banner = formatConnectionBanner({
+      version: String(health.version ?? instance.version),
+      pid: String(health.pid ?? instance.pid),
+      instanceId: String(health.instanceId ?? instance.instanceId),
+      mode: String(health.mode ?? instance.mode),
+      url: instance.url,
+      projectRoot: String(health.projectRoot ?? instance.projectRoot),
+      sessions: sessions as Array<{ id?: unknown; state?: unknown; model?: unknown; backendSessionId?: unknown }>,
+      filters: { ...(options.sessionId ? { sessionId: options.sessionId } : {}), ...(options.threadId ? { threadId: options.threadId } : {}) },
+      thinking: thinkingEnabled,
+      verbose: verboseEnabled,
+      compact: compactEnabled,
+      color: options.color === true && !options.json,
+    });
+    statusOut(banner);
     if (options.json) io.stderr('Streaming events (NDJSON). Press Ctrl+C to stop.');
     else io.stdout('Streaming events. Press Ctrl+C to stop.');
 
@@ -324,7 +351,17 @@ export async function followMonitor(options: MonitorOptions, io: MonitorIO): Pro
         onEvent: (event) => {
           if (event.sequence <= lastSequence) return;
           lastSequence = event.sequence;
-          io.stdout(formatEventLine(event, { color: options.color && !options.json, json: options.json }));
+          if (options.json) {
+            io.stdout(formatEventLine(event, { color: false, json: true }));
+            return;
+          }
+          if (compactEnabled) {
+            const line = formatEventLine(event, { color: options.color === true, thinking: thinkingEnabled });
+            if (line) io.stdout(line);
+            return;
+          }
+          const rendered = renderer.render(event);
+          if (rendered) io.stdout(rendered);
         },
         onShutdown: () => {
           statusOut('Bridge shutting down (bridge_shutdown). Waiting for the bridge to restart...');
