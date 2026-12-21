@@ -45,6 +45,7 @@ interface StopOutcome { stopped: boolean; error?: string }
 export class SessionManager {
   readonly events = new EventStore();
   private sessions = new Map<string, BridgeSession>();
+  private sessionModels = new Map<string, string>();
   private turns = new Map<string, BridgeTurn>();
 
   private streamHealthUnsubscribe?: () => void;
@@ -68,9 +69,28 @@ export class SessionManager {
 
   get backendKind(): FreebuffBackend['kind'] { return this.backend.kind; }
 
-  listSessions(): BridgeSession[] { return [...this.sessions.values()]; }
+  /** Attach the latest selected model to a session for display and discovery. */
+  setSessionModel(sessionId: string, model: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    const clean = model.trim();
+    if (!clean) return;
+    this.sessionModels.set(sessionId, clean);
+    session.updatedAt = new Date().toISOString();
+  }
 
-  getSession(id: string): BridgeSession | undefined { return this.sessions.get(id); }
+  private withModel(session: BridgeSession): BridgeSession {
+    const model = this.sessionModels.get(session.id);
+    if (!model) return session;
+    return { ...session, model } as unknown as BridgeSession;
+  }
+
+  listSessions(): BridgeSession[] { return [...this.sessions.values()].map((session) => this.withModel(session)); }
+
+  getSession(id: string): BridgeSession | undefined {
+    const session = this.sessions.get(id);
+    return session ? this.withModel(session) : undefined;
+  }
 
   /** Maximum retained sessions; inactive ones are evicted oldest-first. */
   private static readonly MAX_SESSIONS = 1_000;
@@ -91,7 +111,10 @@ export class SessionManager {
   if (this.pruneCounter % SessionManager.SESSION_PRUNE_SLACK !== 0) return;
     for (const [id, session] of this.sessions) {
       const active = session.activeTurnId ? this.turns.get(session.activeTurnId) : undefined;
-      if (!active && now - Date.parse(session.updatedAt) > SessionManager.SESSION_TTL_MS) this.sessions.delete(id);
+      if (!active && now - Date.parse(session.updatedAt) > SessionManager.SESSION_TTL_MS) {
+        this.sessions.delete(id);
+        this.sessionModels.delete(id);
+      }
     }
     if (this.sessions.size <= SessionManager.MAX_SESSIONS) return;
     const inactive = [...this.sessions.values()]
@@ -102,6 +125,7 @@ export class SessionManager {
       .sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
     for (const session of inactive.slice(0, this.sessions.size - SessionManager.MAX_SESSIONS)) {
       this.sessions.delete(session.id);
+      this.sessionModels.delete(session.id);
     }
   }
 

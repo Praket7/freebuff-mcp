@@ -195,15 +195,20 @@ test('desktop: SSE failures on a dead port trigger rediscovery onto the new port
 test('handoff: platform-default locations are discovered with no env configured', async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'freebuff-handoff-home-'));
   const previousHome = process.env.HOME;
+  const previousAppData = process.env.APPDATA;
+  const previousLocalAppData = process.env.LOCALAPPDATA;
   const previousEnv = process.env.FREEBUFF_MCP_HANDOFF_FILE;
   const originalHomedir = os.homedir;
   process.env.HOME = home;
+  process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
+  process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
   delete process.env.FREEBUFF_MCP_HANDOFF_FILE;
   (os as unknown as { homedir: () => string }).homedir = () => home;
   try {
     const { readHandoff, defaultHandoffPaths } = await import('../src/desktop/handoff.js');
     const target = defaultHandoffPaths()[0];
     assert.ok(target, 'this platform has a default handoff path');
+    assert.ok(target.startsWith(home), 'test must write only inside temp home, never real AppData');
     await fs.mkdir(path.dirname(target), { recursive: true });
     await fs.writeFile(
       target,
@@ -216,6 +221,8 @@ test('handoff: platform-default locations are discovered with no env configured'
   } finally {
     (os as unknown as { homedir: () => string }).homedir = originalHomedir;
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousAppData === undefined) delete process.env.APPDATA; else process.env.APPDATA = previousAppData;
+    if (previousLocalAppData === undefined) delete process.env.LOCALAPPDATA; else process.env.LOCALAPPDATA = previousLocalAppData;
     if (previousEnv === undefined) delete process.env.FREEBUFF_MCP_HANDOFF_FILE; else process.env.FREEBUFF_MCP_HANDOFF_FILE = previousEnv;
     await fs.rm(home, { recursive: true, force: true });
   }

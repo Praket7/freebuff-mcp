@@ -124,10 +124,19 @@ test('doctor --json sets the failure exit code exactly like human mode', async (
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'freebuff-doctor-home-'));
   const bin = await fs.mkdtemp(path.join(os.tmpdir(), 'freebuff-doctor-bin-'));
   try {
-    // Isolate completely: no CLI on PATH, no Desktop artifacts under HOME, no
-    // Freebuff env vars — the report must be a failure either way it prints.
-    const env: Record<string, string> = { PATH: bin, HOME: home };
+    // Isolate completely: no CLI on PATH, no Desktop artifacts under HOME/profile,
+    // no Freebuff env vars — the report must be a failure either way it prints.
+    const env: Record<string, string> = {
+      PATH: bin,
+      HOME: home,
+      USERPROFILE: home,
+      APPDATA: path.join(home, 'AppData', 'Roaming'),
+      LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
+      XDG_CONFIG_HOME: path.join(home, '.config'),
+      XDG_STATE_HOME: path.join(home, '.local', 'state'),
+    };
     if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+    if (process.env.PATHEXT) env.PATHEXT = process.env.PATHEXT;
     const child = spawn(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'doctor', '--json'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     child.stdout?.on('data', (chunk) => { stdout += chunk.toString(); });

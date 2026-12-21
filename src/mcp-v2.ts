@@ -8,6 +8,8 @@ import { TurnManager } from './bridge/turn-manager.js';
 import { BackendTurnResult, BridgeError, ErrorCodes, toErrorShape, BackendSession, FreebuffBackend } from './bridge/types.js';
 import { Json } from './types.js';
 import { assertSafeId, redact } from './security.js';
+import { MonitorServer, isMonitorEnabled } from './monitor/server.js';
+import { createAutoMonitorController } from './monitor/launcher.js';
 import { VERSION } from './version.js';
 
 const json = (value: unknown): Json => value as Json;
@@ -320,16 +322,42 @@ export function createV2ServerFromAdapter(adapter: V2Adapter): McpServer {
   }), true, messageSearchOutput);
 
   // --- Session/turn lifecycle ---
-  const createThread = async (args: { cwd?: string; continueConversationId?: string }) => shapeError(async () => {
+  const createThread = async (args: { cwd?: string; continueConversationId?: string; model?: string; harnessId?: string }) => shapeError(async () => {
     const cwd = typeof args.cwd === 'string' && args.cwd ? args.cwd : (process.env.FREEBUFF_PROJECT_ROOT ?? process.cwd());
     const session = await adapter.sessions.createSession({ cwd, ...(args.continueConversationId ? { continueBackendId: assertSafeId(args.continueConversationId) } : {}) });
-    return { ok: true, sessionId: session.id, ...(session.backendSessionId ? { threadId: session.backendSessionId } : {}), backend: session.backend, backendSessionId: session.backendSessionId, backendHandleId: session.backendHandleId, state: session.state };
+    const requestedModel = args.model?.trim() || process.env.FREEBUFF_DEFAULT_MODEL?.trim() || undefined;
+    if (requestedModel) {
+      if (typeof adapter.backend.setModel !== 'function') {
+        throw new BridgeError(ErrorCodes.BACKEND_UNAVAILABLE, `The ${session.backend} backend cannot change models.`);
+      }
+      if (session.backend !== 'cli') {
+        const caps = await adapter.backend.probe();
+        if (!caps.canSetModel) throw new BridgeError(ErrorCodes.DESKTOP_AUTH_REQUIRED, 'Model changes require write authorization.');
+      }
+      await adapter.backend.setModel(adapter.sessions.toBackendSession(session), requestedModel, args.harnessId);
+      adapter.sessions.setSessionModel(session.id, requestedModel);
+      adapter.sessions.events.append({
+        sessionId: session.id,
+        turnId: session.activeTurnId ?? `model-selection:${session.id}`,
+        threadId: session.backendSessionId ?? session.id,
+        type: 'connection_state',
+        state: 'model_selected',
+        message: requestedModel,
+        metadata: { model: requestedModel },
+      });
+    }
+    return { ok: true, sessionId: session.id, ...(session.backendSessionId ? { threadId: session.backendSessionId } : {}), backend: session.backend, backendSessionId: session.backendSessionId, backendHandleId: session.backendHandleId, state: session.state, ...(requestedModel ? { model: requestedModel } : {}) };
   });
   const createThreadOutput = z.object({
     ok: z.literal(true), sessionId: z.string(), threadId: z.string().optional(), backend: z.enum(['desktop', 'cli']),
-    backendSessionId: z.string().optional(), backendHandleId: z.string().optional(), state: z.string(),
+    backendSessionId: z.string().optional(), backendHandleId: z.string().optional(), state: z.string(), model: z.string().optional(),
   });
-  const createThreadSchema = { cwd: z.string().optional(), continueConversationId: id.optional() };
+  const createThreadSchema = {
+    cwd: z.string().optional(),
+    continueConversationId: id.optional(),
+    model: z.string().min(1).max(200).optional(),
+    harnessId: z.string().min(1).max(200).optional(),
+  };
   write('create_thread', 'Create a bridge session in the selected project, or attach to an existing Freebuff conversation. The result includes a sessionId and, when provided by Freebuff, a threadId.', createThreadSchema, createThread, { outputSchema: createThreadOutput });
   write('start_thread', 'Compatibility name for create_thread. Creates a bridge session or attaches to an existing conversation and returns the identifiers needed by later tools.', createThreadSchema, createThread, { outputSchema: createThreadOutput });
 
@@ -465,6 +493,7 @@ export function createV2ServerFromAdapter(adapter: V2Adapter): McpServer {
     }
     if (typeof adapter.backend.setModel !== 'function') throw new BridgeError(ErrorCodes.BACKEND_UNAVAILABLE, `The ${session.backend} backend cannot change models.`);
     await adapter.backend.setModel(backendSession, args.model, args.harnessId);
+    adapter.sessions.setSessionModel(session.id, args.model);
     return { ok: true };
   }), { idempotentHint: true });
 
@@ -658,8 +687,40 @@ export async function runStdioV2(): Promise<void> {
   const adapter = createDefaultAdapter();
   const server = createV2ServerFromAdapter(adapter);
   const handle = serveStdio(() => server, { legacy: 'serve', maxSubscriptions: 64, onerror: (error) => console.error(error.message) });
+  let monitor: MonitorServer | undefined;
+  if (isMonitorEnabled()) {
+    try {
+      monitor = await MonitorServer.start({
+        sessions: adapter.sessions,
+        projectRoot: process.env.FREEBUFF_PROJECT_ROOT ?? process.cwd(),
+        mode: 'stdio',
+        version: VERSION,
+      });
+    } catch (error) {
+      monitor = undefined;
+      console.error(`freebuff-mcp monitor: local monitor server did not start: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  let unsubscribeAutoMonitor: (() => void) | undefined;
+  if (monitor) {
+    const autoMonitor = createAutoMonitorController(monitor);
+    autoMonitor.maybeLaunch('serve');
+    unsubscribeAutoMonitor = adapter.sessions.events.subscribe(() => { autoMonitor.maybeLaunch('turn'); });
+  }
   let shutdown: Promise<void> | undefined;
-  const cleanup = () => shutdown ??= (async () => { await adapter.dispose(); await handle.close(); })();
+  const cleanup = () => shutdown ??= (async () => {
+    unsubscribeAutoMonitor?.();
+    try { await monitor?.close(); } catch { /* best effort */ }
+    await adapter.dispose();
+    await handle.close();
+  })();
   process.once('SIGINT', () => { void cleanup(); });
   process.once('SIGTERM', () => { void cleanup(); });
+  process.once('exit', () => { monitor?.removeInstanceFileSync(); });
+  // Close the monitor when the stdio transport ends without a signal.
+  const inner = server.server as unknown as { onclose?: () => void };
+  const previousOnClose = inner.onclose;
+  inner.onclose = () => {
+    try { previousOnClose?.(); } finally { void cleanup(); }
+  };
 }

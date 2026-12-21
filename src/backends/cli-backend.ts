@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { CliPtyManager, detectCliRateLimit, cliConversationExists, findFreebuffCli, findLatestCliConversationId, readCliConversationMessages, readCliConversationSnapshot, readCliRunState, cliTurnStateString, findChatDir, waitForCliTurnEnd, type CliTurnMarkers } from '../pty.js';
-import { assertSafeId, redact } from '../security.js';
+import { assertSafeId, redact, redactString } from '../security.js';
+import { CliChatStreamer } from '../monitor/cli-chat-stream.js';
 import { BackendCapabilities, BackendEventInput, BackendSession, BackendTurnResult, BridgeError, ErrorCodes, FreebuffBackend } from '../bridge/types.js';
 
 const TEST_COMMAND = /\b(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bcargo\s+test\b/i;
@@ -91,8 +92,8 @@ export class CliBackend implements FreebuffBackend {
       canSendMessage: this.authVerified,
       canStop: this.authVerified,
       canResume: false,
-      canSetModel: this.authVerified,
-      canSetReasoning: this.authVerified,
+      canSetModel: false,
+      canSetReasoning: false,
       canListAttachments: false,
       notes: [
         `Freebuff CLI found (${path.basename(cli)}); PTY fallback available.`,
@@ -171,20 +172,40 @@ export class CliBackend implements FreebuffBackend {
       this.authVerified = true;
       this.lastSessionError = undefined;
       const activeConvId = conversationId ?? snapshot.conversationId;
+      // Stream live chat activity (user prompt, assistant text, tool calls,
+      // commands, file changes, test runs) from chat-messages.json while the
+      // turn executes rather than waiting until completion.
+      const streamer = new CliChatStreamer(activeConvId ?? session.backendSessionId, onEvent);
+      if (activeConvId) await streamer.start(session.cwd, activeConvId, signal);
+      streamer.emitPrompt(text);
       // When the CLI has not created a conversation yet, inspect a bounded
       // post-submit PTY tail for an explicit quota denial. Without one, do not
       // label an unacknowledged prompt as user input; report the ambiguity as
       // a failed/unconfirmed submission so callers can act on it.
-      const turnEnd = activeConvId
-        ? await waitForCliTurnEnd(session.cwd, activeConvId, baseline, signal, 15 * 60_000, () => {
-          return this.readSubmissionTail(session.id, outputBefore);
-        })
-        : await this.waitForCliSubmissionWithoutConversation(session.id, signal);
-      // Emit coarse progress events derived from PTY output deltas.
-      let currentOutput = snapshot.output;
-      try { currentOutput = this.manager.snapshot(session.id).output; } catch { /* retain the send-time snapshot */ }
-      const ptyOutput = currentOutput.slice(outputBefore);
-      this.emitPtyProgress(session, ptyOutput, onEvent);
+      let turnEnd;
+      try {
+        turnEnd = activeConvId
+          ? await waitForCliTurnEnd(session.cwd, activeConvId, baseline, signal, 15 * 60_000, () => {
+            return this.readSubmissionTail(session.id, outputBefore);
+          })
+          : await this.waitForCliSubmissionWithoutConversation(session.id, signal);
+      } finally {
+        await streamer.stopAndFlush();
+      }
+      if (turnEnd.assistantMessage && !streamer.hasEmittedAssistantText(turnEnd.assistantMessage) && onEvent) {
+        void onEvent({
+          ...(activeConvId ? { threadId: activeConvId } : {}),
+          type: 'assistant_message',
+          message: redactString(turnEnd.assistantMessage).slice(0, 20_000),
+        });
+      }
+      // Fall back to coarse PTY deltas only when no structured chat events arrived.
+      if (streamer.emittedCount <= 1) {
+        let currentOutput = snapshot.output;
+        try { currentOutput = this.manager.snapshot(session.id).output; } catch { /* retain the send-time snapshot */ }
+        const ptyOutput = currentOutput.slice(outputBefore);
+        this.emitPtyProgress(session, ptyOutput, onEvent);
+      }
       const exited = snapshot.exited;
       const finalState = exited ? 'failed' : turnEnd.state;
       return {
@@ -290,26 +311,15 @@ export class CliBackend implements FreebuffBackend {
     );
   }
 
-  /**
-   * Model and reasoning effort are set through the harness slash commands, the
-   * same mechanism `resume` uses. These are advertised via `canSetModel` /
-   * `canSetReasoning`, so they must exist rather than being claimed.
-   */
-  async setModel(session: BackendSession, model: string, _harnessId = 'codebuff'): Promise<unknown> {
+  // The Freebuff CLI opens interactive pickers for these commands. A PTY
+  // write cannot verify a selection, so do not claim a setting was applied.
+  async setModel(_session: BackendSession, model: string, _harnessId = 'codebuff'): Promise<never> {
     if (!model || model.length > 200) throw new BridgeError(ErrorCodes.INVALID_INPUT, 'Invalid model.');
-    let snapshot;
-    try { snapshot = await this.manager.send(session.id, `/model ${model}`, session.cwd, session.backendSessionId); } catch (error) { this.invalidateAuthorizationOnAuthError(error); throw error; }
-    if (snapshot.exited) throw new BridgeError(ErrorCodes.BACKEND_UNAVAILABLE, 'The Freebuff CLI exited before the model could be set.');
-    this.authVerified = true;
-    return redact({ model, output: snapshot.output.slice(-4_000) });
+    throw new BridgeError(ErrorCodes.BACKEND_UNAVAILABLE, 'The CLI model picker cannot be controlled reliably by the bridge.', 'Select the model in Freebuff or use an authorized Desktop session.');
   }
 
-  async setReasoning(session: BackendSession, effort: string | null): Promise<unknown> {
-    let snapshot;
-    try { snapshot = await this.manager.send(session.id, `/reasoning ${effort ?? ''}`.trimEnd(), session.cwd, session.backendSessionId); } catch (error) { this.invalidateAuthorizationOnAuthError(error); throw error; }
-    if (snapshot.exited) throw new BridgeError(ErrorCodes.BACKEND_UNAVAILABLE, 'The Freebuff CLI exited before the reasoning effort could be set.');
-    this.authVerified = true;
-    return redact({ effort, output: snapshot.output.slice(-4_000) });
+  async setReasoning(_session: BackendSession, _effort: string | null): Promise<never> {
+    throw new BridgeError(ErrorCodes.BACKEND_UNAVAILABLE, 'The CLI reasoning picker cannot be controlled reliably by the bridge.', 'Select reasoning effort in Freebuff or use an authorized Desktop session.');
   }
 
   /** Conversation id -> project root that owns it, so reads route to the right chat store. */

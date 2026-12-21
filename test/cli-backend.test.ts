@@ -85,7 +85,7 @@ test('cli backend: a later authentication failure clears previously verified wri
       dispose: () => undefined,
     };
     const session = { id: 'pty-1', backend: 'cli' as const, backendSessionId: 'conversation-1', cwd: '/tmp/project' };
-    await assert.rejects(() => backend.setReasoning(session, 'high'), /NOT_AUTHENTICATED/);
+    await assert.rejects(() => backend.sendMessage({ session, text: 'hello' }), /NOT_AUTHENTICATED/);
     const caps = await backend.probe();
     assert.equal(caps.authorization, 'unknown');
     assert.equal(caps.canSendMessage, false);
@@ -182,38 +182,18 @@ function stubManager(backend: CliBackend, exited = false): StubCall[] {
   return calls;
 }
 
-test('cli backend: advertised model and reasoning capabilities are actually implemented', async () => {
+test('cli backend: interactive model and reasoning pickers are not advertised as writable', async () => {
   const backend = new CliBackend('/tmp/project');
+  (backend as unknown as { authVerified: boolean }).authVerified = true;
   const caps = await backend.probe();
-  // A capability that is reported must exist: advertising canSetModel without a
-  // setModel implementation is what this guards against.
-  for (const [capability, method] of [['canSetModel', 'setModel'], ['canSetReasoning', 'setReasoning']] as const) {
-    if (caps[capability]) {
-      assert.equal(typeof (backend as unknown as Record<string, unknown>)[method], 'function', `${capability} implies ${method}()`);
-    }
-  }
-
+  assert.equal(caps.canSetModel, false);
+  assert.equal(caps.canSetReasoning, false);
   const calls = stubManager(backend);
-  const session = { id: 'pty-1', backend: 'cli' as const, backendSessionId: '8f0c1e2a-1234-5678-9abc-def012345678', cwd: '/tmp/project' };
-  await backend.setModel(session, 'z-ai/glm-5.3-flash');
-  await backend.setReasoning(session, 'high');
-  assert.deepEqual(calls.map((c) => c.text), ['/model z-ai/glm-5.3-flash', '/reasoning high']);
-  assert.ok(calls.every((c) => c.conversationId === session.backendSessionId), 'the verified conversation id is preserved');
-});
-
-test('cli backend: model changes fail loudly when the CLI exits', async () => {
-  const backend = new CliBackend('/tmp/project');
-  stubManager(backend, true);
-  const session = { id: 'pty-1', backend: 'cli' as const, backendSessionId: '8f0c1e2a-1234-5678-9abc-def012345678', cwd: '/tmp/project' };
-  await assert.rejects(
-    () => backend.setModel(session, 'some/model'),
-    (error: unknown) => error instanceof BridgeError && error.code === ErrorCodes.BACKEND_UNAVAILABLE,
-  );
-  await assert.rejects(
-    () => backend.setReasoning(session, null),
-    (error: unknown) => error instanceof BridgeError && error.code === ErrorCodes.BACKEND_UNAVAILABLE,
-  );
+  const session = { id: 'pty-1', backend: 'cli' as const, cwd: '/tmp/project' };
+  await assert.rejects(() => backend.setModel(session, 'some/model'), (error: unknown) => error instanceof BridgeError && error.code === ErrorCodes.BACKEND_UNAVAILABLE);
+  await assert.rejects(() => backend.setReasoning(session, 'high'), (error: unknown) => error instanceof BridgeError && error.code === ErrorCodes.BACKEND_UNAVAILABLE);
   await assert.rejects(() => backend.setModel(session, ''), (error: unknown) => error instanceof BridgeError && error.code === ErrorCodes.INVALID_INPUT);
+  assert.equal(calls.length, 0, 'interactive commands must not be submitted as prompts');
 });
 
 test('conversation id shape validation accepts real CLI ids and rejects traversal', () => {
