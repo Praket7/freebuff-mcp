@@ -121,6 +121,9 @@ export class MonitorServer {
 
   get instanceFilePath(): string | undefined { return this.instanceFile; }
 
+  /** Number of connected SSE monitor clients. */
+  get clientCount(): number { return this.clients.size; }
+
   private async listen(): Promise<void> {
     this.server = createServer((req, res) => {
       try { this.handleRequest(req, res); }

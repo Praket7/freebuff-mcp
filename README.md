@@ -99,6 +99,8 @@ The monitor is safe by design:
 
 Set `FREEBUFF_MCP_MONITOR=0` to turn the monitor server off. Set `FREEBUFF_MCP_MONITOR_DIR` to change the registry directory.
 
+Set `FREEBUFF_MCP_AUTO_MONITOR=serve` to open a monitor terminal window when the bridge starts, or `FREEBUFF_MCP_AUTO_MONITOR=turn` to open one on the first turn activity. Use `FREEBUFF_MCP_MONITOR_ARGS` to pass safe monitor flags to the new window (only `--no-thinking`, `--thinking`, `--verbose`, `--compact`, `--no-color`, `--json`). Auto-launch is off in CI and under `NODE_ENV=test`, and it never puts the monitor token in the command line.
+
 ## When a connection fails
 
 Run the doctor first. Desktop can be visible while change access remains unavailable. Restart Freebuff Desktop, reopen the project, then run the doctor again if its permission is missing. Check that the command line app is installed plus signed in if Desktop cannot accept changes. Managed command line sessions need the terminal component.

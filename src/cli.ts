@@ -32,7 +32,9 @@ Environment:
   FREEBUFF_CLI_PATH               Explicit Freebuff CLI executable path
   FREEBUFF_MCP_TOKEN              Bearer token for serve-http
   FREEBUFF_MCP_MONITOR=0          Disable the local monitor server (started by serve and serve-http)
-  FREEBUFF_MCP_MONITOR_DIR        Override the monitor instance registry directory`;
+  FREEBUFF_MCP_MONITOR_DIR        Override the monitor instance registry directory
+  FREEBUFF_MCP_AUTO_MONITOR=serve|turn  Auto-open a monitor terminal at startup or on the first turn
+  FREEBUFF_MCP_MONITOR_ARGS       Safe monitor flags for auto-launch (e.g. --verbose --no-color)`;
 
 interface DoctorReport {
   ok: boolean;

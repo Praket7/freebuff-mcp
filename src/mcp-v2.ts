@@ -9,6 +9,7 @@ import { BackendTurnResult, BridgeError, ErrorCodes, toErrorShape, BackendSessio
 import { Json } from './types.js';
 import { assertSafeId, redact } from './security.js';
 import { MonitorServer, isMonitorEnabled } from './monitor/server.js';
+import { createAutoMonitorController } from './monitor/launcher.js';
 import { VERSION } from './version.js';
 
 const json = (value: unknown): Json => value as Json;
@@ -700,8 +701,15 @@ export async function runStdioV2(): Promise<void> {
       console.error(`freebuff-mcp monitor: local monitor server did not start: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+  let unsubscribeAutoMonitor: (() => void) | undefined;
+  if (monitor) {
+    const autoMonitor = createAutoMonitorController(monitor);
+    autoMonitor.maybeLaunch('serve');
+    unsubscribeAutoMonitor = adapter.sessions.events.subscribe(() => { autoMonitor.maybeLaunch('turn'); });
+  }
   let shutdown: Promise<void> | undefined;
   const cleanup = () => shutdown ??= (async () => {
+    unsubscribeAutoMonitor?.();
     try { await monitor?.close(); } catch { /* best effort */ }
     await adapter.dispose();
     await handle.close();
