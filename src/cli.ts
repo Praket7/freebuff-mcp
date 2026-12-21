@@ -9,6 +9,7 @@ import { DesktopBackend } from './backends/desktop-backend.js';
 import { CliBackend } from './backends/cli-backend.js';
 import { anyBackendCapability, nodePtyVersion } from './diagnostics.js';
 import { VERSION } from './version.js';
+import { runMonitorCli } from './monitor/client.js';
 
 const USAGE = `freebuff-mcp — MCP bridge for locally installed Freebuff Desktop and CLI
 
@@ -17,6 +18,7 @@ Usage:
   freebuff-mcp serve-v1           Run the legacy MCP v1 server over stdio (DEPRECATED: frozen, excluded from the 0.2 stability promise)
   freebuff-mcp serve-acp          Run the experimental ACP adapter over stdio
   freebuff-mcp serve-http         Run the authenticated MCP HTTP server
+  freebuff-mcp monitor [options]  Watch live bridge events in a terminal (see: monitor --help)
   freebuff-mcp doctor [--json]    Print structured diagnostics (add --json for machine output)
   freebuff-mcp install [codex] [--write]      Configure Codex (default target)
   freebuff-mcp install claude [--write] [--project]   Configure Claude Code
@@ -28,7 +30,9 @@ Environment:
   FREEBUFF_ORCHESTRATOR_URL       Explicit Desktop URL (skips discovery)
   FREEBUFF_MCP_HANDOFF_FILE       Explicit Desktop handoff file path
   FREEBUFF_CLI_PATH               Explicit Freebuff CLI executable path
-  FREEBUFF_MCP_TOKEN              Bearer token for serve-http`;
+  FREEBUFF_MCP_TOKEN              Bearer token for serve-http
+  FREEBUFF_MCP_MONITOR=0          Disable the local monitor server (started by serve and serve-http)
+  FREEBUFF_MCP_MONITOR_DIR        Override the monitor instance registry directory`;
 
 interface DoctorReport {
   ok: boolean;
@@ -177,6 +181,7 @@ async function main(): Promise<void> {
       return;
     case 'serve-acp': await runAcp(); return;
     case 'serve-http': await runHttp(); return;
+    case 'monitor': process.exitCode = await runMonitorCli(flags); return;
     case 'version': console.log(VERSION); return;
     case 'doctor': {
       const report = await collectDoctor();

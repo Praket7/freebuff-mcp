@@ -75,6 +75,28 @@ It listens on `127.0.0.1` port `8788`. Requests need the token in `FREEBUFF_MCP_
 
 ACP is another tool connection format. This project's ACP support is experimental. Use MCP to do normal work.
 
+## Watch live work from a terminal
+
+Each `freebuff-mcp serve` and `freebuff-mcp serve-http` process starts a small local monitor server. Watch its events from another terminal:
+
+```sh
+freebuff-mcp monitor --list
+freebuff-mcp monitor
+```
+
+The monitor finds live bridges through a private per-user registry. With no selector it picks the bridge for the current project, or the most recently started bridge. Use `--pid <pid>` or `--instance <id>` to pick a bridge, `--session <id>` or `--thread <id>` to filter events, and `--after <seq>` to start after a sequence number. `--json` prints one redacted JSON event per line. `--no-color` turns off colors. `--help` shows all options.
+
+The monitor shows assistant text, tool use, commands, test results, changed files, approval requests, turn endings, and errors. Raw terminal escape codes are removed. It reconnects on its own when the bridge restarts or drops the stream, and resumes from the last sequence. Press Ctrl+C to stop.
+
+The monitor is safe by design:
+
+- The server binds only to `127.0.0.1` on a spare port.
+- Every request needs a random per-instance token. The token stays in a private file (`0600`) and is never printed by `--list`.
+- All routes are read-only. The monitor makes no model calls and never starts an agent.
+- Every event and session payload is redacted before it leaves the server.
+
+Set `FREEBUFF_MCP_MONITOR=0` to turn the monitor server off. Set `FREEBUFF_MCP_MONITOR_DIR` to change the registry directory.
+
 ## When a connection fails
 
 Run the doctor first. Desktop can be visible while change access remains unavailable. Restart Freebuff Desktop, reopen the project, then run the doctor again if its permission is missing. Check that the command line app is installed plus signed in if Desktop cannot accept changes. Managed command line sessions need the terminal component.

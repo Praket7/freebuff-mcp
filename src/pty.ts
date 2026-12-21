@@ -482,6 +482,13 @@ export async function waitForCliTurnEnd(
     if (cliSessionIsOver(logText)) {
       return { state: 'failed', proven: true, error: 'FREEBUFF_SESSION_OVER: The Freebuff CLI session has ended and is holding queued messages until it rejoins. Restart or rejoin Freebuff before sending another message.' };
     }
+    if (/startAgentRun request failed/i.test(logText) || (getPtyOutput && /Failed to start agent run/i.test(getPtyOutput()))) {
+      return {
+        state: 'failed',
+        proven: true,
+        error: 'Freebuff CLI failed to start the agent run (startAgentRun request failed). Check network connectivity or retry.',
+      };
+    }
     const [runStateStat, logStat] = await Promise.all([
       fs.stat(path.join(dir, 'run-state.json')).catch(() => null),
       fs.stat(path.join(dir, 'log.jsonl')).catch(() => null),

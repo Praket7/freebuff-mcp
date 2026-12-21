@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { detectRuntime, Runtime } from './runtime.js';
 import { createDefaultAdapter, createV2ServerFromAdapter } from './mcp-v2.js';
 import { VERSION } from './version.js';
+import { MonitorServer, isMonitorEnabled } from './monitor/server.js';
 
 function writeNames(caps: Awaited<ReturnType<Runtime['capabilities']>>): Set<string> { const map={sendMessage:'send_message',stop:'stop_thread',resume:'resume_thread',setModel:'set_model',setReasoning:'set_reasoning'}; return new Set(Object.entries(caps.actions??{sendMessage:!caps.readOnly,stop:!caps.readOnly,resume:!caps.readOnly,setModel:!caps.readOnly,setReasoning:!caps.readOnly}).filter(([,v])=>v).map(([k])=>map[k as keyof typeof map])); }
 
@@ -73,6 +74,20 @@ export async function runHttp(): Promise<void> {
   // cancellation, and client-disconnect abort propagation via the SDK's
   // toNodeHandler adapter.
   const adapter = createDefaultAdapter();
+  let monitor: MonitorServer | undefined;
+  if (isMonitorEnabled()) {
+    try {
+      monitor = await MonitorServer.start({
+        sessions: adapter.sessions,
+        projectRoot: process.env.FREEBUFF_PROJECT_ROOT ?? process.cwd(),
+        mode: 'http',
+        version: VERSION,
+      });
+    } catch (error) {
+      monitor = undefined;
+      console.error(`freebuff-mcp monitor: local monitor server did not start: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   const mcpHandler = createMcpHandler(() => createV2ServerFromAdapter(adapter), { legacy: 'stateless' });
   const nodeHandler = toNodeHandler(mcpHandler, { onerror: (error) => console.error('[MCP HTTP]', error) });
   const host = process.env.FREEBUFF_MCP_HOST ?? '127.0.0.1';
@@ -138,8 +153,13 @@ export async function runHttp(): Promise<void> {
   });
 
   let shutdown: Promise<void> | undefined;
-  const cleanup = () => shutdown ??= (async () => { await adapter.dispose(); await mcpHandler.close().catch(() => undefined); })();
+  const cleanup = () => shutdown ??= (async () => {
+    try { await monitor?.close(); } catch { /* best effort */ }
+    await adapter.dispose();
+    await mcpHandler.close().catch(() => undefined);
+  })();
   httpServer.once('close', () => { void cleanup(); });
+  process.once('exit', () => { monitor?.removeInstanceFileSync(); });
   const stop = () => { void cleanup(); httpServer.close(); };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
