@@ -241,7 +241,10 @@ export class MonitorServer {
     }, this.keepaliveMs);
     timer.unref?.();
 
-    const unsubscribe = events.subscribe(() => drain());
+    const unsubscribe = events.subscribe((changedThreadId) => {
+      if (threadId && changedThreadId !== threadId) return;
+      drain();
+    });
     const client: SseClient = {
       res,
       timer,

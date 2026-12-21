@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { BackendEventInput, BridgePhase } from '../bridge/types.js';
@@ -9,6 +10,17 @@ const WRITE_TOOLS = /^(write_file|str_replace|edit_file|create_file|delete_file|
 const READ_TOOLS = /^(read_files?|list_directory|glob|code_search|grep|find_files|search)$/i;
 const MAX_OUTPUT_PREVIEW = 1_500;
 const MAX_TEXT_CHUNK = 8_000;
+const MAX_EMITTED_TEXT_HASHES = 512;
+
+/**
+ * Adaptive poll delay: stream large chat files less often instead of stopping.
+ * Monitoring always continues, regardless of file size.
+ */
+export function adaptivePollDelayMs(fileSizeBytes: number, baseMs = 350): number {
+  if (fileSizeBytes <= 512 * 1024) return baseMs;
+  if (fileSizeBytes <= 2 * 1024 * 1024) return Math.max(baseMs, 1000);
+  return Math.max(baseMs, 2000);
+}
 
 interface ChatToolBlock {
   type: 'tool';
@@ -80,13 +92,14 @@ export class CliChatStreamer {
   private readonly textOffsets = new Map<string, number>();
   private readonly startedTools = new Set<string>();
   private readonly finishedTools = new Set<string>();
-  private readonly emittedTexts = new Set<string>();
+  private readonly emittedTextHashes = new Map<string, string>();
   private promptEmitted = false;
   private count = 0;
 
   private lastMtimeMs = -1;
   private lastSize = -1;
   private timer?: NodeJS.Timeout;
+  private inFlightPoll?: Promise<void>;
   private polling = false;
   private stopped = false;
   private cwd?: string;
@@ -102,10 +115,29 @@ export class CliChatStreamer {
     return this.count;
   }
 
+  private hashText(text: string): string {
+    return createHash('sha256').update(text).digest('hex');
+  }
+
+  /** Remember the latest hash for a block key, evicting the oldest entry past the cap. */
+  private rememberAssistantText(blockKey: string, text: string): void {
+    const hash = this.hashText(text.trim());
+    this.emittedTextHashes.set(blockKey, hash);
+    while (this.emittedTextHashes.size > MAX_EMITTED_TEXT_HASHES) {
+      const oldest = this.emittedTextHashes.keys().next();
+      if (oldest.done) break;
+      this.emittedTextHashes.delete(oldest.value);
+    }
+  }
+
   hasEmittedAssistantText(text: string): boolean {
     const normalized = text.trim();
     if (!normalized) return true;
-    return this.emittedTexts.has(normalized);
+    const hash = this.hashText(normalized);
+    for (const value of this.emittedTextHashes.values()) {
+      if (value === hash) return true;
+    }
+    return false;
   }
 
   private emit(event: BackendEventInput): void {
@@ -186,7 +218,7 @@ export class CliChatStreamer {
           const delta = redactString(msg.content.slice(prev));
           this.textOffsets.set(key, msg.content.length);
           if (delta.trim()) {
-            this.emittedTexts.add(msg.content.trim());
+            this.rememberAssistantText(key, msg.content);
             this.emit({
               type: prev === 0 && msg.isComplete ? 'assistant_message' : 'assistant_delta',
               message: delta.slice(0, MAX_TEXT_CHUNK),
@@ -209,7 +241,7 @@ export class CliChatStreamer {
             const delta = redactString(content.slice(prev));
             this.textOffsets.set(bKey, content.length);
             if (delta.trim()) {
-              this.emittedTexts.add(content.trim());
+              this.rememberAssistantText(bKey, content);
               this.emit({
                 type: prev === 0 && msg.isComplete ? 'assistant_message' : 'assistant_delta',
                 message: delta.slice(0, MAX_TEXT_CHUNK),
@@ -289,20 +321,32 @@ export class CliChatStreamer {
     // Seed any pre-existing messages so only new turn activity is streamed.
     await this.readAndApply(true);
     if (this.stopped || signal?.aborted) return;
-    this.timer = setInterval(() => {
-      if (this.stopped || signal?.aborted) {
-        this.clearTimer();
-        return;
-      }
-      void this.readAndApply(false);
-    }, this.pollIntervalMs);
-    this.timer.unref?.();
+    this.scheduleNext(signal);
     signal?.addEventListener('abort', () => this.clearTimer(), { once: true });
+  }
+
+  private scheduleNext(signal?: AbortSignal): void {
+    if (this.stopped || signal?.aborted) {
+      this.clearTimer();
+      return;
+    }
+    const delay = adaptivePollDelayMs(Math.max(0, this.lastSize), this.pollIntervalMs);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      if (this.stopped || signal?.aborted) return;
+      const poll = this.readAndApply(false).catch(() => undefined);
+      this.inFlightPoll = poll;
+      void poll.finally(() => {
+        if (this.inFlightPoll === poll) this.inFlightPoll = undefined;
+        this.scheduleNext(signal);
+      });
+    }, delay);
+    this.timer.unref?.();
   }
 
   private clearTimer(): void {
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = undefined;
     }
   }
@@ -335,6 +379,10 @@ export class CliChatStreamer {
   async stopAndFlush(): Promise<void> {
     this.stopped = true;
     this.clearTimer();
+    if (this.inFlightPoll) {
+      await this.inFlightPoll;
+      this.inFlightPoll = undefined;
+    }
     this.lastMtimeMs = -1;
     this.lastSize = -1;
     await this.readAndApply(false);

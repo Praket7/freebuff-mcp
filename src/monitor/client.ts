@@ -279,7 +279,9 @@ export async function followMonitor(options: MonitorOptions, io: MonitorIO): Pro
 
     if (lastInstanceId !== undefined && lastInstanceId !== instance.instanceId) {
       // A different bridge process has its own event sequence space.
-      lastSequence = options.afterSequence;
+      // Reset to 0 (not options.afterSequence): a restarted bridge starts at
+      // sequence 1, so reusing --after <N> would skip events 1..N.
+      lastSequence = 0;
     }
     lastInstanceId = instance.instanceId;
 
