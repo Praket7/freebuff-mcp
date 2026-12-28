@@ -1,7 +1,9 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
 import * as pty from 'node-pty';
 import { assertSafeId } from './security.js';
 
@@ -181,6 +183,76 @@ export async function findLatestCliConversationId(cwd: string, minimumMtimeMs = 
   } catch { /* try the legacy project key */ }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return candidates[0]?.id ?? null;
+}
+
+/** The pid recorded by the CLI process that created a conversation log. */
+async function cliLogOwnerPid(logFile: string): Promise<number | undefined> {
+  const handle = await fs.open(logFile, 'r').catch(() => undefined);
+  if (!handle) return undefined;
+  try {
+    const head = Buffer.alloc(64 * 1024);
+    const { bytesRead } = await handle.read(head, 0, head.length, 0);
+    for (const line of head.subarray(0, bytesRead).toString('utf8').split(/\r?\n/)) {
+      try {
+        const pid = asRecord(JSON.parse(line))?.pid;
+        if (typeof pid === 'number') return pid;
+      } catch { /* partially written or non-JSON line */ }
+    }
+  } catch { /* unreadable log */ } finally { await handle.close().catch(() => undefined); }
+  return undefined;
+}
+
+/** Parent pid of every running process. Not available on Windows. */
+async function readParentPids(): Promise<Map<number, number>> {
+  const parents = new Map<number, number>();
+  if (process.platform === 'linux') {
+    // Slim images have no `ps`. The parent pid is the second field after the
+    // command name, which is in parentheses and can itself contain spaces.
+    for (const entry of await fs.readdir('/proc').catch(() => [])) {
+      if (!/^\d+$/.test(entry)) continue;
+      const stat = await fs.readFile(`/proc/${entry}/stat`, 'utf8').catch(() => '');
+      const parent = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+      if (parent) parents.set(Number(entry), parent);
+    }
+  } else if (process.platform !== 'win32') {
+    const { stdout } = await promisify(execFile)('ps', ['-A', '-o', 'pid=,ppid='], { timeout: 2000, maxBuffer: 2 * 1024 * 1024 }).catch(() => ({ stdout: '' }));
+    for (const line of stdout.split('\n')) {
+      const [pid, parent] = line.trim().split(/\s+/).map(Number);
+      if (pid && parent) parents.set(pid, parent);
+    }
+  }
+  return parents;
+}
+
+/**
+ * Find the conversation created by one specific CLI process. Several CLIs can
+ * share a project folder, so the most recently modified chat may belong to
+ * another one. Every CLI log record carries the pid of the process that wrote
+ * it, so match on that and never guess. The npm `freebuff` command runs the CLI
+ * as a child process, so descendants of `cliPid` count too (except on Windows).
+ * The mtime floor skips chats from before this CLI started, whose pid may have
+ * been reused.
+ */
+export async function findCliConversationIdByPid(cwd: string, cliPid: number, minimumMtimeMs: number): Promise<string | null> {
+  const owners = new Map<number, string>();
+  for (const chats of chatRoots(cwd)) {
+    const entries = await fs.readdir(chats, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !verifyConversationIdShape(entry.name)) continue;
+      const logFile = path.join(chats, entry.name, 'log.jsonl');
+      const stat = await fs.stat(logFile).catch(() => null);
+      if (!stat || stat.mtimeMs < minimumMtimeMs) continue;
+      const pid = await cliLogOwnerPid(logFile);
+      if (pid === cliPid) return entry.name;
+      if (pid) owners.set(pid, entry.name);
+    }
+  }
+  if (!owners.size) return null;
+  const parents = await readParentPids();
+  for (const [pid, id] of owners) {
+    for (let parent = parents.get(pid); parent && parent > 1; parent = parents.get(parent)) if (parent === cliPid) return id;
+  }
+  return null;
 }
 
 /**
@@ -579,7 +651,14 @@ export class CliPtyManager {
       this.sessions.delete(safeId);
       throw new Error('FREEBUFF_CLI_NOT_READY: the CLI did not leave its Connecting screen and become interactive within 12 seconds. Check CLI connectivity, then retry.');
     }
-    state.conversationId ??= (await findLatestCliConversationId(cwd, startedAt - 1000)) ?? undefined;
+    // The CLI can draw its prompt before it creates the chat log. A prompt sent
+    // without knowing the chat cannot be tracked, so allow for a slow start.
+    const identityDeadline = Date.now() + 5_000;
+    while (!state.conversationId && !state.exited) {
+      state.conversationId = (await findCliConversationIdByPid(cwd, term.pid, startedAt - 1000)) ?? undefined;
+      if (state.conversationId || Date.now() >= identityDeadline) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, 250));
+    }
     return { id: safeId, conversationId: state.conversationId, pid: term.pid, output: state.output, screenText: state.screen.text(), exited: state.exited, exitCode: state.exitCode };
   }
 
@@ -592,7 +671,7 @@ export class CliPtyManager {
     const clean = normalizeCliPrompt(text, this.inputPlatform);
     state.term.write('\x15');
     await new Promise<void>((resolve) => setTimeout(resolve, 50));
-    state.conversationId ??= (await findLatestCliConversationId(cwd, state.startedAt - 1000)) ?? undefined;
+    state.conversationId ??= (await findCliConversationIdByPid(cwd, state.term.pid, state.startedAt - 1000)) ?? undefined;
     const baseline = state.conversationId
       ? await readCliTurnMarkers(cwd, state.conversationId).catch(() => ({ capturedAtMs: Date.now(), runStateMtimeMs: 0, logBytes: 0, logMtimeMs: 0 }))
       : { capturedAtMs: Date.now(), runStateMtimeMs: 0, logBytes: 0, logMtimeMs: 0 };

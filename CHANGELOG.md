@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Match each CLI session to its own chat by process id. The bridge used the newest chat in the project, so two CLIs in one folder could report each other's output or completion.
+
 ## 0.2.9 (2026-12-28)
 
 - Ignore idle session-over messages until a submitted run has actually started, so a resumed hour can complete normally.
