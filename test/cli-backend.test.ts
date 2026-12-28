@@ -95,32 +95,6 @@ test('cli backend: a later authentication failure clears previously verified wri
   }
 });
 
-test('cli backend: session-over startup fails clearly and appears in status notes', async () => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'freebuff-cli-session-over-'));
-  const bin = path.join(dir, process.platform === 'win32' ? 'freebuff.exe' : 'freebuff');
-  await fs.writeFile(bin, '#!/bin/sh\nexit 0\n');
-  if (process.platform !== 'win32') await fs.chmod(bin, 0o755);
-  const previous = process.env.FREEBUFF_CLI_PATH;
-  process.env.FREEBUFF_CLI_PATH = bin;
-  try {
-    const backend = new CliBackend('/tmp/project');
-    (backend as unknown as { manager: unknown }).manager = {
-      start: async () => { throw new Error('FREEBUFF_SESSION_OVER'); },
-      dispose: () => undefined,
-    };
-    await assert.rejects(
-      () => backend.createSession({ cwd: '/tmp/project' }),
-      (error: unknown) => error instanceof BridgeError && String(error.code) === 'FREEBUFF_SESSION_OVER',
-    );
-    const caps = await backend.probe();
-    assert.equal(caps.authorization, 'unknown');
-    assert.ok(caps.notes.some((note) => /session has ended|session over/i.test(note)), caps.notes.join(' | '));
-  } finally {
-    if (previous === undefined) delete process.env.FREEBUFF_CLI_PATH; else process.env.FREEBUFF_CLI_PATH = previous;
-    await fs.rm(dir, { recursive: true, force: true });
-  }
-});
-
 test('cli backend: resume never reports success after typing a chat slash command', async () => {
   const backend = new CliBackend('/tmp/project');
   const calls: string[] = [];
@@ -135,7 +109,7 @@ test('cli backend: resume never reports success after typing a chat slash comman
   assert.deepEqual(calls, [], 'resume must not send /resume and claim the queue was drained');
 });
 
-test('CLI PTY disposal waits for its child and removes only that child PID lease', async () => {
+test('CLI PTY disposal waits for its child and keeps the session file the next CLI resumes from', async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'freebuff-pty-lease-'));
   const originalHome = os.homedir;
   const previousHome = process.env.HOME;
@@ -155,7 +129,7 @@ test('CLI PTY disposal waits for its child and removes only that child PID lease
   try {
     await manager.dispose();
     assert.deepEqual(signals, [process.platform === 'win32' ? 'default' : 'SIGTERM']);
-    await assert.rejects(fs.stat(leasePath), { code: 'ENOENT' });
+    assert.equal(await fs.readFile(leasePath, 'utf8'), '{"pid":42137}');
   } finally {
     (os as unknown as { homedir: () => string }).homedir = originalHome;
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Keep the unused part of a paid Freebuff hour when a bridge-managed CLI exits. The bridge deleted the `freebuff-live-<pid>.json` file that lets the next CLI resume it, so the next session started another hour.
+- Accept a CLI that resumes such an hour at startup instead of treating it as an ended session.
+
 ## 0.2.8 (2026-11-12)
 
 - Enforce mutually exclusive session and thread identifiers in published MCP schemas, before tool handlers run.

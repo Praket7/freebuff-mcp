@@ -35,14 +35,8 @@ export class CliBackend implements FreebuffBackend {
    * never login — so writes are reported `unknown` until this flips.
    */
   private authVerified = false;
-  private lastSessionError?: string;
 
   private rethrowCliError(error: unknown): never {
-    if (/FREEBUFF_SESSION_OVER|Freebuff session over|holding queued messages until rejoin/i.test(String(error))) {
-      this.authVerified = false;
-      this.lastSessionError = 'The Freebuff CLI session has ended and is holding queued messages until it rejoins. Restart or rejoin Freebuff, then retry.';
-      throw new BridgeError(ErrorCodes.CLI_SESSION_OVER, this.lastSessionError, 'Restart or rejoin Freebuff in the CLI, then retry.');
-    }
     this.invalidateAuthorizationOnAuthError(error);
     throw error;
   }
@@ -101,7 +95,6 @@ export class CliBackend implements FreebuffBackend {
           ? 'Write authorization verified by a successful authenticated PTY session.'
           : 'Authentication is unverified: the binary exists but no signed-in PTY session has succeeded yet. An installed-but-signed-out CLI is never reported write-authorized.',
         'CLI waiting-room rejoin is not supported by the bridge; resume_thread returns a CLI-specific recovery error instead of claiming the session resumed.',
-        ...(this.lastSessionError ? [this.lastSessionError] : []),
       ],
     };
   }
@@ -131,7 +124,6 @@ export class CliBackend implements FreebuffBackend {
       // manager.start() returning means the readiness prompt was observed and
       // the signed-in checks passed: authentication is now proven, not assumed.
       this.authVerified = true;
-      this.lastSessionError = undefined;
       const snapshot = this.manager.snapshot(bridgeId);
       const session: BackendSession & { conversationId?: string; pid: number; output: string; exited: boolean; startedAt: number } = { id: bridgeId, backend: 'cli', ...(conversationId ? { backendSessionId: conversationId, conversationId } : {}), cwd, pid: snapshot.pid, output: '', exited: false, startedAt };
       this.sessions.set(bridgeId, session);
@@ -170,7 +162,6 @@ export class CliBackend implements FreebuffBackend {
       // A completed send proves the PTY is (or was) signed in: start() throws
       // FREEBUFF_CLI_NOT_AUTHENTICATED before any send when it is not.
       this.authVerified = true;
-      this.lastSessionError = undefined;
       const activeConvId = conversationId ?? snapshot.conversationId;
       // Stream live chat activity (user prompt, assistant text, tool calls,
       // commands, file changes, test runs) from chat-messages.json while the

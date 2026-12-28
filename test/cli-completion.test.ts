@@ -217,64 +217,55 @@ test('cli startup allows the normal idle-session log line before the first messa
   });
 });
 
-test('cli startup rejects a crash-resumed hour that is explicitly waiting to rejoin', async () => {
-  await withHome(async (home) => {
-    const cwd = path.join(home, 'proj');
-    const conv = 'conv-crash-resume';
-    await makeConv(home, cwd, conv, {
-      messages: [
-        { msg: '[chat-runtime] Freebuff session over; holding queued messages until rejoin' },
-        { via: 'crash', msg: '[freebuff-session] resuming the hour a previous CLI left behind' },
-      ],
-    });
-    const manager = new CliPtyManager();
-    const session = {
-      term: { pid: process.pid, write: () => undefined, kill: () => undefined },
-      cwd,
-      startedAt: Date.now(),
-      conversationId: conv,
-      output: '',
-      screen: { text: () => 'Enter a coding task or / for commands' },
-      exited: false,
-    };
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set('pty-crash-resume', session);
-    try {
-      await assert.rejects(() => manager.start('pty-crash-resume', cwd), /FREEBUFF_SESSION_OVER/);
-    } finally {
-      manager.dispose();
-    }
-  });
-});
+/**
+ * Stand-in for the Freebuff CLI's paid-hour handling: it holds its session in
+ * `freebuff-live-<pid>.json`, keeps that file when it is terminated, and on
+ * startup resumes the session of a CLI that is no longer running. It logs `via`
+ * both at the top level and in `data`, so the bridge must accept either shape.
+ */
+const RESUMING_CLI = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const config = path.join(process.env.HOME, '.config', 'manicode');
+const cwd = process.argv[process.argv.indexOf('--cwd') + 1];
+const key = path.basename(cwd) + '--' + createHash('sha256').update(path.resolve(cwd)).digest('hex').slice(0, 12);
+const chat = path.join(config, 'projects', key, 'chats', 'chat-' + process.pid);
+fs.mkdirSync(chat, { recursive: true });
+const log = (record) => fs.appendFileSync(path.join(chat, 'log.jsonl'), JSON.stringify({ pid: process.pid, ...record }) + '\\n');
+log({ msg: '[chat-runtime] Freebuff session over; holding queued messages until rejoin' });
+const own = path.join(config, 'freebuff-live-' + process.pid + '.json');
+const running = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const left = fs.readdirSync(config).find((name) => name.startsWith('freebuff-live-') && !running(parseInt(name.slice('freebuff-live-'.length))));
+if (left) {
+  fs.renameSync(path.join(config, left), own);
+  log({ via: 'crash', data: { via: 'crash' }, msg: '[freebuff-session] resuming the hour a previous CLI left behind' });
+} else fs.writeFileSync(own, 'session-of-' + process.pid);
+process.stdout.write('Enter a coding task or / for commands\\r\\n');
+setInterval(() => {}, 1000);
+`;
 
-test('cli startup ignores crash-recovery markers that predate this PTY process', async () => {
+test('cli startup resumes the paid hour that a closed CLI left behind', { skip: process.platform === 'win32' ? 'the stub CLI needs a POSIX PTY' : false }, async () => {
   await withHome(async (home) => {
     const cwd = path.join(home, 'proj');
-    const conv = 'conv-stale-crash-resume';
-    const dir = await makeConv(home, cwd, conv, {
-      messages: [
-        { msg: '[chat-runtime] Freebuff session over; holding queued messages until rejoin' },
-        { via: 'crash', msg: '[freebuff-session] resuming the hour a previous CLI left behind' },
-      ],
-    });
-    const startupLogBytes = (await fs.stat(path.join(dir, 'log.jsonl'))).size;
-    await fs.appendFile(path.join(dir, 'log.jsonl'), `${JSON.stringify({ msg: '[chat-runtime] Freebuff session over; holding queued messages until rejoin' })}\n`);
-    const manager = new CliPtyManager();
-    const session = {
-      term: { pid: process.pid, write: () => undefined, kill: () => undefined },
-      cwd,
-      startedAt: Date.now(),
-      conversationId: conv,
-      startupLogBytes,
-      output: '[chat-runtime] Freebuff session over; holding queued messages until rejoin',
-      screen: { text: () => 'Your first message starts the session. Enter a coding task or / for commands' },
-      exited: false,
-    };
-    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set('pty-stale-crash', session);
+    const config = path.join(home, '.config', 'manicode');
+    const bin = path.join(home, 'freebuff');
+    await fs.mkdir(cwd);
+    await fs.writeFile(bin, RESUMING_CLI, { mode: 0o755 });
+    const previous = process.env.FREEBUFF_CLI_PATH;
+    process.env.FREEBUFF_CLI_PATH = bin;
+    const first = new CliPtyManager();
+    const second = new CliPtyManager();
     try {
-      const result = await manager.start('pty-stale-crash', cwd);
-      assert.equal(result.id, 'pty-stale-crash');
+      const { pid: firstPid } = await first.start('pty-first', cwd);
+      await first.dispose();
+      const { pid: secondPid } = await second.start('pty-second', cwd);
+      await second.send('pty-second', 'hello', cwd);
+      assert.notEqual(secondPid, firstPid);
+      assert.equal(await fs.readFile(path.join(config, `freebuff-live-${secondPid}.json`), 'utf8'), `session-of-${firstPid}`);
     } finally {
-      manager.dispose();
+      await Promise.all([first.dispose(), second.dispose()]);
+      if (previous === undefined) delete process.env.FREEBUFF_CLI_PATH; else process.env.FREEBUFF_CLI_PATH = previous;
     }
   });
 });
