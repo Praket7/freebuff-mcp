@@ -225,6 +225,7 @@ export class CliChatStreamer {
             this.emit({
               type: prev === 0 && msg.isComplete ? 'assistant_message' : 'assistant_delta',
               message: delta.slice(0, MAX_TEXT_CHUNK),
+              metadata: { blockKey: key },
             });
           }
         }
@@ -249,6 +250,7 @@ export class CliChatStreamer {
               this.emit({
                 type: prev === 0 && msg.isComplete ? 'assistant_message' : 'assistant_delta',
                 message: delta.slice(0, MAX_TEXT_CHUNK),
+                metadata: { blockKey: bKey },
               });
             }
           }
@@ -273,6 +275,7 @@ export class CliChatStreamer {
                 tool: toolName,
                 command,
                 phase,
+                metadata: { toolCallId: toolKey },
               });
             } else {
               this.emit({
@@ -280,6 +283,7 @@ export class CliChatStreamer {
                 tool: toolName,
                 phase,
                 ...(files.length ? { files } : {}),
+                metadata: { toolCallId: toolKey },
               });
             }
           }
@@ -302,6 +306,7 @@ export class CliChatStreamer {
                 command,
                 phase,
                 ...(outputText ? { message: outputText } : {}),
+                metadata: { toolCallId: toolKey },
               });
             } else {
               this.emit({
@@ -310,6 +315,7 @@ export class CliChatStreamer {
                 phase,
                 ...(files.length ? { files } : {}),
                 ...(outputText ? { message: outputText } : {}),
+                metadata: { toolCallId: toolKey },
               });
             }
           }

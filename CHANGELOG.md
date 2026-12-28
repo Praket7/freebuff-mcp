@@ -9,6 +9,9 @@
 - Report a prompt that Freebuff refuses, for example because the quota is used up, within seconds and with Freebuff's reason. The CLI is closed, so it cannot start the refused prompt later.
 - Fail a prompt that the CLI does not start within 45 seconds, and add `FREEBUFF_MCP_CLI_ACK_TIMEOUT_MS` to change the limit.
 - Keep a running CLI turn going when the agent's own output mentions a rate limit, or when its Freebuff session ends while it finishes a step. These turns were reported as `rate_limited` or `failed` while still working.
+- ACP: show tool calls and commands as they run, and separate the agent's messages with a paragraph break. Only assistant text was sent before.
+- ACP: return an error for a prompt whose turn fails, is refused or does not finish. These prompts ended with `end_turn`, as if they had succeeded.
+- ACP: start Freebuff with the first prompt instead of when a session opens, so clients that open sessions only to check the agent no longer launch the CLI.
 
 - Ignore idle session-over messages until a submitted run has actually started, so a resumed hour can complete normally.
 

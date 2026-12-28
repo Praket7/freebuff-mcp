@@ -531,6 +531,10 @@ test('cli chat streamer: incrementally streams user prompt, assistant text, tool
   assert.equal(events.some((e) => e.type === 'assistant_delta'), false);
   assert.ok(events.some((e) => e.type === 'tool_started' && e.tool === 'write_file' && Array.isArray(e.files) && (e.files as string[]).includes('src/demo.ts')));
   assert.ok(events.some((e) => e.type === 'command_started' && e.command === 'pnpm test' && e.phase === 'running_tests'));
+  const writeStarted = events.find((e) => e.type === 'tool_started' && e.tool === 'write_file');
+  assert.equal((writeStarted?.metadata as Record<string, unknown> | undefined)?.toolCallId, 'tc-1');
+  const commandStarted = events.find((e) => e.type === 'command_started');
+  assert.equal((commandStarted?.metadata as Record<string, unknown> | undefined)?.toolCallId, 'tc-2');
 
   // Poll 2: incremental text delta + tool outputs arrive -> file_changed, tool_finished, command_finished.
   const beforeCount = events.length;
@@ -553,9 +557,13 @@ test('cli chat streamer: incrementally streams user prompt, assistant text, tool
 
   const added = events.slice(beforeCount);
   assert.ok(added.some((e) => e.type === 'assistant_message' && e.message === 'Checking the repo... Done!'));
+  const messageEvent = added.find((e) => e.type === 'assistant_message');
+  assert.equal((messageEvent?.metadata as Record<string, unknown> | undefined)?.blockKey, 'a-new:b1');
   assert.ok(added.some((e) => e.type === 'file_changed' && Array.isArray(e.files) && (e.files as string[]).includes('src/demo.ts')));
   assert.ok(added.some((e) => e.type === 'tool_finished' && e.tool === 'write_file'));
   assert.ok(added.some((e) => e.type === 'command_finished' && e.command === 'pnpm test' && e.phase === 'running_tests' && !String(e.message).includes('sk-123456789')));
+  const writeFinished = added.find((e) => e.type === 'tool_finished' && e.tool === 'write_file');
+  assert.equal((writeFinished?.metadata as Record<string, unknown> | undefined)?.toolCallId, 'tc-1');
   assert.equal(streamer.hasEmittedAssistantText('Checking the repo... Done!'), true);
 });
 

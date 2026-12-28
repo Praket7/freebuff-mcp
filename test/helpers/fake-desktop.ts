@@ -50,6 +50,8 @@ export interface FakeDesktop {
 export interface FakeDesktopOptions {
   /** How long a turn stays `running` before it settles. */
   turnDelayMs?: number;
+  /** How long creating a thread takes. */
+  createDelayMs?: number;
   resumeTurn?: boolean;
   /** Record the turn as failed (`lastTurnOutcome: "error"`). */
   failTurn?: boolean;
@@ -191,6 +193,7 @@ const threads = new Map<string, Record<string, unknown>>([
         messages.set(id, []);
         sendSse();
         if (dropAfterCommit('/api/threads')) return undefined;
+        if (options.createDelayMs) await new Promise((resolve) => setTimeout(resolve, options.createDelayMs));
         return json(response, created);
       }
 
