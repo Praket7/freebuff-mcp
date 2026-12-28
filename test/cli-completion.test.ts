@@ -285,26 +285,6 @@ test('cli completion: an explicit quota denial in the post-submit PTY tail is ra
   });
 });
 
-test('cli completion: a post-submit session-over log fails instead of waiting for timeout', async () => {
-  await withHome(async (home) => {
-    const cwd = path.join(home, 'proj');
-    const conv = 'conv-session-over';
-    await makeConv(home, cwd, conv, { runState: { sessionState: { mainAgentState: { runId: 'run-1' } } }, messages: [userMsg] });
-    const baseline = await readCliTurnMarkers(cwd, conv);
-    const dir = path.join(home, '.config', 'manicode', 'projects', projectKey(cwd), 'chats', conv);
-    const waiting = waitForCliTurnEnd(cwd, conv, baseline, undefined, 3_000);
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    await fs.appendFile(path.join(dir, 'log.jsonl'), [
-      { msg: '[send-message] Sending message with sdk run config' },
-      { message: '[chat-runtime] Freebuff session over; holding queued messages until rejoin' },
-    ].map((record) => JSON.stringify(record)).join('\n') + '\n', 'utf8');
-    const result = await waiting;
-    assert.equal(result.state, 'failed');
-    assert.equal(result.proven, true);
-    assert.match(result.error ?? '', /FREEBUFF_SESSION_OVER/);
-  });
-});
-
 test('cli completion: idle and resumed-hour logs after submit do not preempt a successful turn', async () => {
   await withHome(async (home) => {
     const cwd = path.join(home, 'proj');
@@ -645,10 +625,13 @@ test('cli completion: sendMessage without a conversation id is unconfirmed, not 
   const backend = new CliBackend('/tmp/project');
   (backend as unknown as { manager: unknown }).manager = {
     send: async (id: string) => ({ id, pid: 1, output: 'stub', exited: false }),
-    snapshot: () => { throw new Error('FREEBUFF_CLI_SESSION_NOT_FOUND'); },
+    snapshot: (id: string) => ({ id, pid: 1, output: 'stub', exited: false }),
+    findConversation: async () => undefined,
+    kill: () => undefined,
     dispose: () => undefined,
   };
-  const result = await backend.sendMessage({ session: { id: 'pty-1', backend: 'cli', cwd: '/tmp/project' }, text: 'hello' });
+  process.env.FREEBUFF_MCP_CLI_ACK_TIMEOUT_MS = '100';
+  const result = await backend.sendMessage({ session: { id: 'pty-1', backend: 'cli', cwd: '/tmp/project' }, text: 'hello' }).finally(() => { delete process.env.FREEBUFF_MCP_CLI_ACK_TIMEOUT_MS; });
   assert.equal(result.state, 'failed');
   assert.match(String(result.error ?? ''), /no conversation id/i);
 });
@@ -658,6 +641,8 @@ test('cli completion: an explicit PTY quota denial returns rate_limited without 
   (backend as unknown as { manager: unknown }).manager = {
     send: async (id: string) => ({ id, pid: 1, output: '', exited: false }),
     snapshot: (id: string) => ({ id, pid: 1, output: '', screenText: 'Session limit reached. Choose another model or visit plans.', exited: false }),
+    findConversation: async () => undefined,
+    kill: () => undefined,
     dispose: () => undefined,
   };
   const result = await backend.sendMessage({ session: { id: 'pty-rate-1', backend: 'cli', cwd: '/tmp/project' }, text: 'hello' });

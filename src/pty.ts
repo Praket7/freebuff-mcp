@@ -96,44 +96,78 @@ const CLI_SESSION_OVER = /(?:Freebuff session over|holding queued messages until
  * Generic mentions of "slow", queues, durations, or remaining quota are not
  * enough to infer rate limiting and must never be treated as such. */
 export function detectCliRateLimit(text: string): string | undefined {
-  const tail = text.slice(-4_096).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
-  const explicitDenial = /(?:^|\n)\s*(?:error:\s*)?session limit reached\b/i.test(tail)
-    || /(?:^|\n)\s*rate[- ]limited(?:[.!:]|$)/i.test(tail)
-    || /free mode is briefly at capacity/i.test(tail)
-    || /too many freebuff sessions on this network/i.test(tail)
-    || /(?:freebuff|free mode|free tier).{0,100}\b(?:rate[- ]limited|quota exhausted|limit reached)\b/i.test(tail);
+  const plain = text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  const explicitDenial = /(?:^|\n)\s*(?:error:\s*)?session limit reached\b/i.test(plain)
+    || /(?:^|\n)\s*rate[- ]limited(?:[.!:]|$)/i.test(plain)
+    || /free mode is briefly at capacity/i.test(plain)
+    || /too many freebuff sessions on this network/i.test(plain)
+    || /(?:freebuff|free mode|free tier).{0,100}\b(?:rate[- ]limited|quota exhausted|limit reached)\b/i.test(plain);
   return explicitDenial
     ? 'Freebuff is rate-limited or at capacity. Wait for the quota window to reset, or choose another available model, then retry.'
     : undefined;
 }
 
-export function cliTerminalIsReady(screen: string): boolean {
-  return CLI_READY_PROMPT.test(screen) && !CLI_CONNECTING.test(screen);
+export interface CliPromptBlock {
+  state: 'failed' | 'rate_limited';
+  error: string;
 }
 
-export function cliSessionIsOver(text: string): boolean { return CLI_SESSION_OVER.test(text); }
+const CLI_ADMISSION_ACTION = /\bEnter: (?:choose another model|retry|take over|confirm and send|change model)\b/i;
 
-/** The idle gate also logs "session over" during normal startup. Diagnose a
- * stopped turn only when the gate follows evidence of a submitted run. */
-export function cliTurnSessionEnded(text: string): boolean {
-  let started = false;
-  let ended = false;
-  for (const line of text.split(/\r?\n/)) {
-    let message = line;
-    try {
-      const record = asRecord(JSON.parse(line));
-      if (record) message = [record.msg, record.message].filter((value): value is string => typeof value === 'string').join(' ');
-    } catch { /* also accept human-readable logs */ }
-    if (/\[send-message\] Sending message with sdk run config|\[message-queue\] Processing next message from queue/i.test(message)) {
-      started = true;
-      ended = false;
-    } else if (/\[freebuff-session\] resuming the hour a previous CLI left behind/i.test(message)) {
-      ended = false;
-    } else if (started && cliSessionIsOver(message)) {
-      ended = true;
-    }
+/** What the CLI says when it refuses a prompt, and what the user can do about it. */
+const CLI_ADMISSION_DENIALS: { state: CliPromptBlock['state']; text: RegExp; advice: string }[] = [
+  {
+    state: 'rate_limited',
+    text: /(?:Not enough hours for|The accounts on this device share one daily allowance|Today's usage doesn't cover|An hour of|Session limit reached)\b.{0,320}?Choose another model or visit https:\/\/freebuff\.com\/plans\.?/i,
+    advice: 'Wait for the quota window or choose another model in Freebuff, then retry.',
+  },
+  {
+    state: 'rate_limited',
+    text: /Too many Freebuff sessions on this network\.\s*Try again after another session finishes\.?/i,
+    advice: 'Wait for another Freebuff session to finish, then retry.',
+  },
+  {
+    state: 'failed',
+    text: /(?:Freebuff is already running elsewhere\. Take over that session\?|Your paid session is in use elsewhere\.|Limited access without a subscription allows one session across CLI and Desktop\.|Your concurrent-session limit across CLI and Desktop is reached\.)/i,
+    advice: 'The bridge does not take over another Freebuff session. Close the other session, then retry.',
+  },
+  {
+    state: 'failed',
+    text: /[A-Za-z0-9][^.]{0,80}? (?:starts a new session|may spend wallet hours|takes .{1,40} from your balance)(?=.{0,200}\bEnter: confirm and send\b)/i,
+    advice: 'The bridge does not confirm this because it may spend hours or end another session. Confirm it in Freebuff or choose another model, then retry.',
+  },
+  {
+    state: 'failed',
+    text: /(?:This account is suspended\.|Freebuff is unavailable in [A-Z]{2}\.|Freebuff could not verify your location\.|Freebuff detected .{1,80} traffic\.|This server cannot safely start or resume your session yet\.|This session was taken over elsewhere\.|This session was released\.|This Freebuff session was released or taken over by another instance\.)/i,
+    advice: 'Resolve this in Freebuff, then retry.',
+  },
+];
+
+/**
+ * Detect a CLI dialog that refuses the submitted prompt. These appear only on
+ * the screen, never in log.jsonl or run-state.json. The "Starting your model
+ * session" box also offers "Esc: back to draft", so only an Enter action or
+ * known denial text counts.
+ */
+export function detectCliPromptBlock(text: string): CliPromptBlock | undefined {
+  // Join wrapped and boxed dialog lines, so a message matches as one sentence.
+  const flat = text
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\u2500-\u257f]/g, ' ')
+    .replace(/\u2019/g, "'")
+    .replace(/\s+/g, ' ');
+  for (const { state, text: pattern, advice } of CLI_ADMISSION_DENIALS) {
+    const denial = pattern.exec(flat)?.[0];
+    if (denial) return { state, error: `FREEBUFF_ADMISSION_BLOCKED: Freebuff did not accept the prompt: ${redactString(denial)} ${advice}` };
   }
-  return ended;
+  const action = CLI_ADMISSION_ACTION.exec(flat)?.[0];
+  return action
+    ? { state: 'failed', error: `FREEBUFF_ADMISSION_BLOCKED: Freebuff did not accept the prompt and is waiting at a dialog ("${action}"). Resolve it in Freebuff, then retry.` }
+    : undefined;
+}
+
+export function cliTerminalIsReady(screen: string): boolean {
+  return CLI_READY_PROMPT.test(screen) && !CLI_CONNECTING.test(screen);
 }
 
 /**
@@ -503,6 +537,8 @@ export interface CliTurnEnd {
   proven: boolean;
   error?: string;
   assistantMessage?: string;
+  /** The CLI never started the submitted prompt. */
+  unstarted?: boolean;
 }
 
 const CLI_ACTIVE_STATES = new Set(['running', 'active', 'busy', 'working', 'thinking']);
@@ -523,6 +559,18 @@ export function cliTurnTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_CLI_TURN_TIMEOUT_MS;
 }
 
+/**
+ * How long the CLI may take to start a submitted prompt. It logs the start
+ * within seconds, but writes nothing when it holds the prompt behind a dialog.
+ * Override it with FREEBUFF_MCP_CLI_ACK_TIMEOUT_MS.
+ */
+export const DEFAULT_CLI_ACK_TIMEOUT_MS = 45_000;
+
+export function cliAckTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number(env.FREEBUFF_MCP_CLI_ACK_TIMEOUT_MS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_CLI_ACK_TIMEOUT_MS;
+}
+
 const UNCONFIRMED_TURN: CliTurnEnd = {
   state: 'waiting_for_user',
   proven: false,
@@ -537,9 +585,20 @@ function cliExited(exitCode?: number): CliTurnEnd {
   };
 }
 
+const START_RUN_FAILURE: CliTurnEnd = {
+  state: 'failed',
+  proven: true,
+  error: 'Freebuff CLI failed to start the agent run (startAgentRun request failed). Check network connectivity or retry.',
+  unstarted: true,
+};
+
+/** How the CLI screen reports that a run could not start. */
+export const CLI_START_FAILURE = /Failed to start agent run/i;
+
+const CLI_TURN_STARTED_PATTERN = /^(?:\[[\w-]+\]\s*)?(?:Processing next message from queue|Sending message with sdk run config|Start agent\b|Main prompt finished)/i;
 const CLI_TURN_FINISHED_PATTERN = /^Main prompt finished\b/i;
 
-interface CliLogRecord { message: string; data?: Record<string, unknown> }
+interface CliLogRecord { message: string; level?: string; data?: Record<string, unknown> }
 
 /**
  * Parse the CLI's own log messages. Tool data, transcripts, and half-written
@@ -554,7 +613,7 @@ function parseCliLogRecords(text: string): CliLogRecord[] {
       const record = asRecord(JSON.parse(line));
       const message = record?.msg ?? record?.message;
       if (!record || record.role !== undefined || typeof message !== 'string') continue;
-      records.push({ message, ...(asRecord(record.data) ? { data: asRecord(record.data)! } : {}) });
+      records.push({ message, ...(typeof record.level === 'string' ? { level: record.level } : {}), ...(asRecord(record.data) ? { data: asRecord(record.data)! } : {}) });
     } catch {
       if (!line.trimStart().startsWith('{')) records.push({ message: line });
     }
@@ -615,6 +674,8 @@ async function sleepInterruptible(ms: number, signal?: AbortSignal): Promise<voi
  * - Abort returns `cancelled`, never `completed`.
  * - A run that ends in an error, or a CLI process that exits without a stored
  *   result, returns `failed`.
+ * - A prompt the CLI refuses, or does not start within `ackTimeoutMs`, returns
+ *   an `unstarted` failure.
  */
 export async function waitForCliTurnEnd(
   cwd: string,
@@ -624,44 +685,31 @@ export async function waitForCliTurnEnd(
   timeoutMs = cliTurnTimeoutMs(),
   getPtyOutput?: () => string,
   getExit?: () => { exitCode?: number } | undefined,
+  ackTimeoutMs = cliAckTimeoutMs(),
 ): Promise<CliTurnEnd> {
   const deadline = Date.now() + Math.max(1_000, timeoutMs);
+  const ackDeadline = Date.now() + ackTimeoutMs;
+  let started = false;
   let sawActive = false;
   for (;;) {
     if (signal?.aborted) return { state: 'cancelled', proven: true };
-    const rateLimit = detectCliRateLimit(getPtyOutput?.() ?? '');
-    if (rateLimit) return { state: 'rate_limited', proven: true, error: rateLimit };
     // Observe the exit before reading the store, so a turn that finished just
     // before the process ended is still reported from its stored result.
     const exit = getExit?.();
     const dir = await findChatDir(cwd, conversationId);
-    if (!dir) {
-      if (exit) return cliExited(exit.exitCode);
-      if (Date.now() >= deadline) return { ...UNCONFIRMED_TURN };
-      await sleepInterruptible(500, signal);
-      continue;
-    }
-    const state = await readCliRunState(dir);
+    const state = dir ? await readCliRunState(dir) : {};
     const turnState = cliTurnStateString(state)?.toLowerCase();
     const logText = await readCliLogText(cwd, conversationId, baseline);
-    const logRateLimit = detectCliRateLimit(logText);
-    if (logRateLimit) return { state: 'rate_limited', proven: true, error: logRateLimit };
-    if (cliTurnSessionEnded(logText)) {
-      return { state: 'failed', proven: true, error: 'FREEBUFF_SESSION_OVER: The Freebuff CLI session has ended and is holding queued messages until it rejoins. Restart or rejoin Freebuff before sending another message.' };
-    }
-    if (/startAgentRun request failed/i.test(logText) || (getPtyOutput && /Failed to start agent run/i.test(getPtyOutput()))) {
-      return {
-        state: 'failed',
-        proven: true,
-        error: 'Freebuff CLI failed to start the agent run (startAgentRun request failed). Check network connectivity or retry.',
-      };
-    }
     const records = parseCliLogRecords(logText);
+    started ||= records.some((record) => CLI_TURN_STARTED_PATTERN.test(record.message));
+    // DEBUG records quote prompts and file paths, so they never prove a refusal.
+    const notices = records.filter((record) => record.level !== 'DEBUG').map((record) => record.message).join('\n');
+    if (/startAgentRun request failed/i.test(notices)) return { ...START_RUN_FAILURE };
     const finished = records.filter((record) => CLI_TURN_FINISHED_PATTERN.test(record.message)).at(-1);
     if (finished?.data?.outputType === 'error') return cliRunFailure(records);
     const [runStateStat, logStat] = await Promise.all([
-      fs.stat(path.join(dir, 'run-state.json')).catch(() => null),
-      fs.stat(path.join(dir, 'log.jsonl')).catch(() => null),
+      dir ? fs.stat(path.join(dir, 'run-state.json')).catch(() => null) : null,
+      dir ? fs.stat(path.join(dir, 'log.jsonl')).catch(() => null) : null,
     ]);
     // Post-submit movement: anything the turn itself wrote after our markers.
     const progressed =
@@ -677,8 +725,18 @@ export async function waitForCliTurnEnd(
     if (freshAssistantMessage || (finished && progressed)) {
       const assistantMessage = freshAssistantMessage
         ? cliAssistantMessage(state)
-        : latestAssistantMessageFromLog(await readCliLogText(cwd, conversationId, baseline)) ?? cliAssistantMessage(state);
+        : latestAssistantMessageFromLog(logText) ?? cliAssistantMessage(state);
       return { state: 'completed', proven: true, ...(assistantMessage ? { assistantMessage } : {}) };
+    }
+    if (!started) {
+      // Once the turn has started, the screen shows the agent's own output,
+      // which can contain the same words. A real refusal then ends the run.
+      const screen = getPtyOutput?.() ?? '';
+      const block = detectCliPromptBlock(screen);
+      if (block) return { ...block, proven: true, unstarted: true };
+      const rateLimit = detectCliRateLimit(screen) ?? detectCliRateLimit(notices);
+      if (rateLimit) return { state: 'rate_limited', proven: true, error: rateLimit, unstarted: true };
+      if (CLI_START_FAILURE.test(screen)) return { ...START_RUN_FAILURE };
     }
     if (turnState && CLI_ACTIVE_STATES.has(turnState)) sawActive = true;
     if (turnState && CLI_FAILED_STATES.has(turnState) && (progressed || sawActive)) {
@@ -696,6 +754,18 @@ export async function waitForCliTurnEnd(
     if (getExit?.()) continue;
     if (turnState && CLI_WAITING_STATES.has(turnState) && (progressed || sawActive)) {
       return { state: 'waiting_for_user', proven: true };
+    }
+    if (!started && !sawActive && Date.now() >= ackDeadline) {
+      // The CLI logs this at startup and while a session drains, so it only
+      // explains a prompt that did not start. It never ends a running turn.
+      return {
+        state: 'failed',
+        proven: false,
+        unstarted: true,
+        error: CLI_SESSION_OVER.test(notices)
+          ? 'FREEBUFF_SESSION_OVER: The Freebuff CLI session has ended and is holding queued messages until it rejoins. Restart or rejoin Freebuff before sending another message.'
+          : `FREEBUFF_PROMPT_NOT_STARTED: The Freebuff CLI did not start the prompt within ${Math.round(ackTimeoutMs / 1_000)} seconds. Open Freebuff to check for a message, then retry.`,
+      };
     }
     if (Date.now() >= deadline) return { ...UNCONFIRMED_TURN };
     await sleepInterruptible(1_000, signal);
@@ -716,7 +786,6 @@ export class CliPtyManager {
     if (existing) {
       if (!cliTerminalIsReady(existing.screen.text())) {
         this.kill(safeId);
-        this.sessions.delete(safeId);
         throw new Error('FREEBUFF_CLI_NOT_READY: the CLI is no longer interactive. Check CLI connectivity, then retry.');
       }
       return { id: safeId, pid: existing.term.pid, output: existing.output, screenText: existing.screen.text(), exited: existing.exited, exitCode: existing.exitCode };
@@ -746,12 +815,11 @@ export class CliPtyManager {
       const takeoverDeadline = Date.now() + 8_000;
       while (Date.now() < takeoverDeadline && !state.exited && !cliTerminalIsReady(state.screen.text())) await new Promise<void>((resolve) => setTimeout(resolve, 250));
     }
-    if (/Freebuff is already running/i.test(state.output) && !cliTerminalIsReady(state.screen.text())) { this.kill(safeId); this.sessions.delete(safeId); throw new Error('FREEBUFF_CLI_ALREADY_RUNNING'); }
-    if (/Not authenticated|Press ENTER to login/i.test(state.output)) { this.kill(safeId); this.sessions.delete(safeId); throw new Error('FREEBUFF_CLI_NOT_AUTHENTICATED'); }
+    if (/Freebuff is already running/i.test(state.output) && !cliTerminalIsReady(state.screen.text())) { this.kill(safeId); throw new Error('FREEBUFF_CLI_ALREADY_RUNNING'); }
+    if (/Not authenticated|Press ENTER to login/i.test(state.output)) { this.kill(safeId); throw new Error('FREEBUFF_CLI_NOT_AUTHENTICATED'); }
     if (state.exited) { this.sessions.delete(safeId); throw new Error('FREEBUFF_CLI_SESSION_EXITED'); }
     if (!cliTerminalIsReady(state.screen.text())) {
       this.kill(safeId);
-      this.sessions.delete(safeId);
       throw new Error('FREEBUFF_CLI_NOT_READY: the CLI did not leave its Connecting screen and become interactive within 12 seconds. Check CLI connectivity, then retry.');
     }
     // The CLI can draw its prompt before it creates the chat log. A prompt sent
@@ -797,10 +865,13 @@ export class CliPtyManager {
     return { id: assertSafeId(id), conversationId: state.conversationId, pid: state.term.pid, output: state.output, screenText: state.screen.text(), exited: state.exited, exitCode: state.exitCode };
   }
 
-  /** Hard-terminate a stuck child process tree. */
+  /** Hard-terminate the CLI process tree and forget the session; the next prompt starts a new one. */
   kill(id: string): void {
-    const state = this.sessions.get(assertSafeId(id));
-    if (!state || state.exited) return;
+    const safeId = assertSafeId(id);
+    const state = this.sessions.get(safeId);
+    if (!state) return;
+    this.sessions.delete(safeId);
+    if (state.exited) return;
     try { state.term.kill(); } catch { /* already gone */ }
     if (process.platform !== 'win32') {
       try { process.kill(-state.term.pid, 'SIGKILL'); } catch { /* process group already gone */ }

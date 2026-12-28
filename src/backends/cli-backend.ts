@@ -1,18 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { CliPtyManager, cliTurnTimeoutMs, detectCliRateLimit, cliConversationExists, findFreebuffCli, findLatestCliConversationId, readCliConversationMessages, readCliConversationSnapshot, readCliRunState, cliTurnStateString, findChatDir, waitForCliTurnEnd, type CliTurnMarkers } from '../pty.js';
+import { CLI_START_FAILURE, CliPtyManager, cliTurnTimeoutMs, detectCliPromptBlock, detectCliRateLimit, cliConversationExists, findFreebuffCli, findLatestCliConversationId, readCliConversationMessages, readCliConversationSnapshot, readCliRunState, cliTurnStateString, findChatDir, waitForCliTurnEnd, type CliTurnEnd, type CliTurnMarkers } from '../pty.js';
 import { assertSafeId, redact, redactString } from '../security.js';
 import { CliChatStreamer } from '../monitor/cli-chat-stream.js';
 import { BackendCapabilities, BackendEventInput, BackendSession, BackendTurnResult, BridgeError, ErrorCodes, FreebuffBackend } from '../bridge/types.js';
 
 const TEST_COMMAND = /\b(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|\bpytest\b|\bgo\s+test\b|\bcargo\s+test\b/i;
 
-interface PendingTurn {
-  text: string;
-  startedAt: number;
-  outputMarker: number;
-  onEvent?: (event: BackendEventInput) => void | Promise<void>;
-  signal?: AbortSignal;
+/**
+ * Whether text would read as a refusal on the CLI screen. Line wrapping can move
+ * these words to the start of a line, which is where a real one appears.
+ */
+function containsRefusal(text: string): boolean {
+  return CLI_START_FAILURE.test(text) || Boolean(detectCliPromptBlock(text) ?? detectCliRateLimit(text.replace(/\s+(?=session limit|rate[- ]limited)/gi, '\n')));
 }
 
 /**
@@ -29,7 +29,6 @@ export class CliBackend implements FreebuffBackend {
   private manager = new CliPtyManager();
   private sessions = new Map<string, BackendSession & { conversationId?: string; pid: number; output: string; exited: boolean; startedAt: number }>();
   private createLocks = new Map<string, Promise<BackendSession>>();
-  private pending = new Map<string, PendingTurn>();
   /**
    * True once a PTY session has actually started (connected interactive prompt observed,
    * authentication challenges passed). A binary on disk proves installation,
@@ -147,19 +146,22 @@ export class CliBackend implements FreebuffBackend {
     // the verified conversation id must still reach the harness.
     const conversationId = state?.backendSessionId ?? session.backendSessionId;
     const startedAt = Date.now();
-    const turnKey = session.id;
     let outputBefore = 0;
+    let quotesRefusal = false;
     try { outputBefore = this.manager.snapshot(session.id).output.length; } catch { /* not a running PTY yet */ }
     // The PTY manager captures these after pasting the prompt but immediately
     // before Enter. This excludes normal startup/idle log entries while still
     // making every subsequent CLI event eligible as turn evidence.
     let baseline: CliTurnMarkers = { capturedAtMs: startedAt, runStateMtimeMs: 0, logBytes: 0, logMtimeMs: 0 };
-    this.pending.set(turnKey, { text, startedAt, outputMarker: outputBefore, onEvent, signal });
     try {
       const snapshot = await this.manager.send(session.id, text, session.cwd, conversationId, (markers) => {
         baseline = markers;
         // Sending can start a new CLI, whose output starts from zero.
-        try { outputBefore = this.manager.snapshot(session.id).output.length; } catch { /* the CLI has exited */ }
+        try {
+          const before = this.manager.snapshot(session.id);
+          outputBefore = before.output.length;
+          quotesRefusal = containsRefusal(text) || containsRefusal(before.screenText ?? '');
+        } catch { /* the CLI has exited */ }
       });
       // A completed send proves the PTY is (or was) signed in: start() throws
       // FREEBUFF_CLI_NOT_AUTHENTICATED before any send when it is not.
@@ -176,17 +178,17 @@ export class CliBackend implements FreebuffBackend {
       const streamer = new CliChatStreamer(activeConvId ?? session.backendSessionId, onEvent);
       if (activeConvId) await streamer.start(session.cwd, activeConvId, signal);
       streamer.emitPrompt(text);
-      // When the CLI has not created a conversation yet, inspect a bounded
-      // post-submit PTY tail for an explicit quota denial. Without one, do not
-      // label an unacknowledged prompt as user input; report the ambiguity as
-      // a failed/unconfirmed submission so callers can act on it.
-      let turnEnd;
+      // The CLI repaints the prompt and the earlier screen. If either quotes a
+      // refusal, the screen proves nothing and only the start timeout applies.
+      const readScreen = () => quotesRefusal ? '' : this.readSubmissionTail(session.id, outputBefore);
+      let turnEnd: CliTurnEnd;
       try {
         turnEnd = activeConvId
-          ? await waitForCliTurnEnd(session.cwd, activeConvId, baseline, signal, cliTurnTimeoutMs(), () => {
-            return this.readSubmissionTail(session.id, outputBefore);
-          }, () => this.readExit(session.id))
+          ? await waitForCliTurnEnd(session.cwd, activeConvId, baseline, signal, cliTurnTimeoutMs(), readScreen, () => this.readExit(session.id))
           : await this.waitForCliSubmissionWithoutConversation(session.id, signal);
+        // Stop an unstarted prompt before flushing the stream. It must not
+        // become admitted while the flush is in progress.
+        if (turnEnd.unstarted) this.manager.kill(session.id);
       } finally {
         await streamer.stopAndFlush();
       }
@@ -198,7 +200,7 @@ export class CliBackend implements FreebuffBackend {
         });
       }
       // Fall back to coarse PTY deltas only when no structured chat events arrived.
-      if (streamer.emittedCount <= 1) {
+      if (!turnEnd.unstarted && streamer.emittedCount <= 1) {
         let currentOutput = snapshot.output;
         try { currentOutput = this.manager.snapshot(session.id).output; } catch { /* retain the send-time snapshot */ }
         const ptyOutput = currentOutput.slice(outputBefore);
@@ -212,8 +214,6 @@ export class CliBackend implements FreebuffBackend {
       };
     } catch (error) {
       return this.rethrowCliError(error);
-    } finally {
-      this.pending.delete(turnKey);
     }
   }
 
@@ -249,10 +249,7 @@ export class CliBackend implements FreebuffBackend {
   private readSubmissionTail(sessionId: string, fromOutput = 0): string {
     try {
       const snapshot = this.manager.snapshot(sessionId);
-      let visible = `${snapshot.output.slice(fromOutput)}\n${snapshot.screenText ?? ''}`;
-      const submitted = this.pending.get(sessionId)?.text;
-      if (submitted) visible = visible.replace(submitted, '[submitted prompt]');
-      return visible.slice(-4_096);
+      return `${snapshot.output.slice(fromOutput)}\n${snapshot.screenText ?? ''}`.slice(-4_096);
     } catch {
       return '';
     }
@@ -278,7 +275,7 @@ export class CliBackend implements FreebuffBackend {
     // nothing to stop then — but a live one must be interrupted for real.
     try { this.manager.stop(session.id); } catch { return; }
     const state = this.sessions.get(session.id);
-    const conversationId = session.backendSessionId ?? state?.conversationId;
+    const conversationId = session.backendSessionId ?? state?.backendSessionId;
     // Confirm the TURN went idle via the chat store. A successfully cancelled
     // interactive CLI stays alive, so the process being alive proves nothing —
     // and hard-killing a healthy session just because it is alive destroys it.

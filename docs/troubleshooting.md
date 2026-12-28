@@ -91,9 +91,13 @@ Run `freebuff-mcp doctor` (or `freebuff-mcp doctor --json`) first — it reports
 
 ## The CLI does not acknowledge a submitted prompt
 
-**Symptoms:** A CLI-backed `run_turn` returns `state: "rate_limited"`, or fails with a message that no conversation id was created and the prompt was not acknowledged.
+**Symptoms:** A CLI-backed `run_turn` returns `state: "rate_limited"` or `state: "failed"` with one of these errors:
 
-**Fixes:** `rate_limited` is returned only for explicit quota or capacity messages, such as “Session limit reached” or “Free mode is briefly at capacity.” Wait for Freebuff's quota window, or choose another available model. A slow model, a countdown, “session over,” or generic queue text alone does not prove a rate limit. If the CLI never acknowledges the prompt and shows no explicit quota message, inspect its screen for a sign-in, session-rejoin, or provider error before retrying.
+- `FREEBUFF_ADMISSION_BLOCKED` — Freebuff refused the prompt. The error contains its reason, for example a used-up quota or a session that is open elsewhere.
+- `FREEBUFF_PROMPT_NOT_STARTED` — the CLI showed no known reason but did not start the prompt within 45 seconds. Change this with `FREEBUFF_MCP_CLI_ACK_TIMEOUT_MS`.
+- `FREEBUFF_SESSION_OVER` — the CLI did not start the prompt and logged that its session is over.
+
+**Fixes:** `rate_limited` is returned only for explicit quota or capacity messages, such as “Session limit reached” or “Free mode is briefly at capacity.” Wait for Freebuff's quota window, or choose another available model. For other refusals, open Freebuff and resolve the message it shows. After you submit a prompt, the bridge does not take over another session or agree to spend hours for you. It closes the CLI after a refused prompt; your next prompt starts a new one in the same conversation.
 
 `resume_thread` cannot reclaim a CLI waiting-room session. The CLI's `/resume` command restores chat context; it does not rejoin the Freebuff session lease. Use `freebuff --continue` in an interactive terminal only after the prior CLI process has exited, then reconnect the bridge to the resulting conversation. Do not erase `message-history.json` or delete `freebuff-live-*.json` as a general recovery step: those files can contain queued work or a live, account-bound session, and the bridge cannot safely determine which entries belong to it. A `freebuff-live-*.json` file that remains after the bridge closes its CLI is expected: if the hour has not expired, the next CLI uses it to resume the rest.
 
