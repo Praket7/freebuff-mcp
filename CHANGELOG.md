@@ -6,6 +6,9 @@
 - Fail a CLI turn when the CLI process exits, when its Freebuff session ends partway, or when the run ends in an error. These turns were reported as still running or as completed. The next prompt in that session starts a new CLI.
 - End the turn as `cancelled` when `stop_thread` stops it.
 - Raise the CLI turn limit from 15 minutes to 24 hours, and add `FREEBUFF_MCP_CLI_TURN_TIMEOUT_MS` to change it. Turns that ran longer were reported as `waiting_for_user` while still working.
+- Report a prompt that Freebuff refuses, for example because the quota is used up, within seconds and with Freebuff's reason. The CLI is closed, so it cannot start the refused prompt later.
+- Fail a prompt that the CLI does not start within 45 seconds, and add `FREEBUFF_MCP_CLI_ACK_TIMEOUT_MS` to change the limit.
+- Keep a running CLI turn going when the agent's own output mentions a rate limit, or when its Freebuff session ends while it finishes a step. These turns were reported as `rate_limited` or `failed` while still working.
 
 - Ignore idle session-over messages until a submitted run has actually started, so a resumed hour can complete normally.
 
