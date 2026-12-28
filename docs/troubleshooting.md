@@ -87,7 +87,7 @@ Run `freebuff-mcp doctor` (or `freebuff-mcp doctor --json`) first — it reports
 
 **Symptoms:** `run_turn` returns `state: "waiting_for_user"`.
 
-**Fixes:** The bridge only reports `completed` after the Desktop stops reporting `running` (or `lastTurnFinishedAt` advances). `waiting_for_user` means that could not be confirmed within bounds — the turn may still be running. Poll `get_turn`/`watch_turn`, and check the Desktop UI for the thread's real state.
+**Fixes:** The bridge only reports `completed` after the Desktop stops reporting `running` (or `lastTurnFinishedAt` advances). `waiting_for_user` means that could not be confirmed within bounds — the turn may still be running. Poll `get_turn`/`watch_turn`, and check the Desktop UI for the thread's real state. A CLI turn is given 24 hours; change this with `FREEBUFF_MCP_CLI_TURN_TIMEOUT_MS`. Your MCP client may stop waiting for `run_turn` sooner, so use `send_message` + `watch_turn` for long turns.
 
 ## The CLI does not acknowledge a submitted prompt
 
@@ -105,6 +105,9 @@ Run `freebuff-mcp doctor` (or `freebuff-mcp doctor --json`) first — it reports
 
 ## Session/turn errors
 
+- `FREEBUFF_SESSION_ENDED` — the Freebuff session ended partway through the turn. Files already changed remain. Send another prompt to continue.
+- `FREEBUFF_RUN_FAILED` — the CLI ended the run with the error shown.
+- `FREEBUFF_CLI_EXITED` — the CLI process ended before the turn finished. Files already changed remain.
 - `FREEBUFF_SESSION_NOT_FOUND` / `FREEBUFF_TURN_NOT_FOUND` — the bridge restarted or the id was mistyped; call `start_thread` again.
 - `FREEBUFF_TURN_ALREADY_ACTIVE` — one active turn per session; `stop_turn` first or wait for the terminal state.
 - `FREEBUFF_CLI_SESSION_REJOIN_UNSUPPORTED` — `resume_thread` cannot reclaim a CLI waiting-room lease; use the interactive CLI recovery steps above.

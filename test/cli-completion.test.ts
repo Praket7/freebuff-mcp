@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { CliBackend } from '../src/backends/cli-backend.js';
-import { CliPtyManager, detectCliRateLimit, normalizeCliPrompt, readCliConversationSnapshot, readCliTurnMarkers, waitForCliTurnEnd } from '../src/pty.js';
+import { CliPtyManager, DEFAULT_CLI_TURN_TIMEOUT_MS, cliTurnTimeoutMs, detectCliRateLimit, normalizeCliPrompt, readCliConversationSnapshot, readCliTurnMarkers, waitForCliTurnEnd } from '../src/pty.js';
 
 /**
  * P0: the CLI must never invent completion.
@@ -80,6 +80,121 @@ test('cli completion: a long turn cannot finish before its terminal transition',
     assert.equal(end.state, 'completed');
     assert.equal(end.proven, true);
     assert.ok(Date.now() - started < 5_000, 'resolved promptly after the real transition');
+  });
+});
+
+test('cli completion: the turn limit defaults to 24 hours and can be overridden', () => {
+  assert.equal(DEFAULT_CLI_TURN_TIMEOUT_MS, 24 * 60 * 60_000);
+  assert.equal(cliTurnTimeoutMs({}), DEFAULT_CLI_TURN_TIMEOUT_MS);
+  assert.equal(cliTurnTimeoutMs({ FREEBUFF_MCP_CLI_TURN_TIMEOUT_MS: '12345' }), 12345);
+  for (const invalid of ['not-a-number', '-1', '0', '']) assert.equal(cliTurnTimeoutMs({ FREEBUFF_MCP_CLI_TURN_TIMEOUT_MS: invalid }), DEFAULT_CLI_TURN_TIMEOUT_MS);
+});
+
+/** Append log records after the prompt was submitted and return how the turn ends. */
+async function endAfter(records: unknown[], getExit?: () => { exitCode?: number } | undefined) {
+  return withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const dir = await makeConv(home, cwd, 'conv-end', { messages: [userMsg] });
+    const baseline = await readCliTurnMarkers(cwd, 'conv-end');
+    await fs.appendFile(path.join(dir, 'log.jsonl'), records.map((record) => `${JSON.stringify(record)}\n`).join(''), 'utf8');
+    return waitForCliTurnEnd(cwd, 'conv-end', baseline, undefined, 1_200, undefined, getExit);
+  });
+}
+const finishedWith = (outputType: string) => ({ level: 'DEBUG', msg: 'Main prompt finished', data: { outputType } });
+
+test('cli completion: a session that ends during the turn fails it', async () => {
+  const end = await endAfter([
+    { level: 'ERROR', msg: 'Agent execution failed', data: { error: { message: 'Precondition Required', statusCode: 428, responseBody: JSON.stringify({ error: 'waiting_room_required', message: 'Your free session has ended.' }) } } },
+    finishedWith('error'),
+  ]);
+  assert.equal(end.state, 'failed');
+  assert.match(end.error ?? '', /^FREEBUFF_SESSION_ENDED: Your free session has ended\./);
+});
+
+test('cli completion: a run that ends in an error fails with that error', async () => {
+  const end = await endAfter([{ level: 'ERROR', msg: 'Agent execution failed', data: { error: { message: 'Bad Gateway' } } }, finishedWith('error')]);
+  assert.equal(end.state, 'failed');
+  assert.match(end.error ?? '', /^FREEBUFF_RUN_FAILED: Bad Gateway/);
+});
+
+test('cli completion: a run cancelled in the CLI is cancelled, not failed', async () => {
+  assert.equal((await endAfter([{ level: 'INFO', msg: 'Agent run cancelled by user (abort error)' }, finishedWith('error')])).state, 'cancelled');
+});
+
+test('cli completion: a CLI that exits fails the turn unless its result was already stored', async () => {
+  const exit = () => ({ exitCode: 137 });
+  const died = await endAfter([{ level: 'DEBUG', msg: 'Start agent step' }], exit);
+  assert.equal(died.state, 'failed');
+  assert.match(died.error ?? '', /^FREEBUFF_CLI_EXITED: .*exit code 137/);
+  assert.equal((await endAfter([finishedWith('lastMessage')], exit)).state, 'completed');
+});
+
+test('cli completion: an exit is reported over a waiting state and at the deadline', async () => {
+  await withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const dir = await makeConv(home, cwd, 'conv-exit', { messages: [userMsg] });
+    const baseline = await readCliTurnMarkers(cwd, 'conv-exit');
+    let checks = 0;
+    // The exit appears between the two checks of the first poll.
+    const late = await waitForCliTurnEnd(cwd, 'conv-exit', baseline, undefined, 1_000, undefined, () => (checks++ ? { exitCode: 7 } : undefined));
+    assert.match(late.error ?? '', /^FREEBUFF_CLI_EXITED: .*exit code 7/);
+    await fs.writeFile(path.join(dir, 'run-state.json'), JSON.stringify({ mainAgentState: { turnState: 'waiting_for_user' } }), 'utf8');
+    const waiting = await waitForCliTurnEnd(cwd, 'conv-exit', baseline, undefined, 1_000, undefined, () => ({ exitCode: 9 }));
+    assert.match(waiting.error ?? '', /^FREEBUFF_CLI_EXITED: .*exit code 9/);
+  });
+});
+
+test('cli completion: only new records in a rewritten log end the turn', async () => {
+  await withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const failure = { level: 'ERROR', msg: 'Agent execution failed', data: { error: { message: 'Bad Gateway' } } };
+    const sessionOver = { msg: '[chat-runtime] Freebuff session over; holding queued messages until rejoin' };
+    const endAfterRewrite = async (conv: string, before: unknown[], after: unknown[], turnState?: string) => {
+      const dir = await makeConv(home, cwd, conv, { messages: before, ...(turnState ? { runState: { mainAgentState: { turnState } } } : {}) });
+      const baseline = await readCliTurnMarkers(cwd, conv);
+      await fs.writeFile(path.join(dir, 'log.jsonl'), after.map((record) => `${JSON.stringify(record)}\n`).join(''), 'utf8');
+      const later = new Date(Date.now() + 2_000);
+      await fs.utimes(path.join(dir, 'log.jsonl'), later, later);
+      return waitForCliTurnEnd(cwd, conv, baseline, undefined, 1_000);
+    };
+    for (const [conv, old] of Object.entries({ 'old-error': [failure, finishedWith('error')], 'old-success': [finishedWith('lastMessage')], 'old-session-over': [sessionOver] })) {
+      const end = await endAfterRewrite(conv, old, old);
+      assert.deepEqual([end.state, end.proven], ['waiting_for_user', false], conv);
+    }
+    const failed = await endAfterRewrite('new-error', [userMsg, assistantMsg, userMsg, assistantMsg, userMsg, assistantMsg], [failure, finishedWith('error')], 'idle');
+    assert.match(failed.error ?? '', /^FREEBUFF_RUN_FAILED: Bad Gateway/);
+  });
+});
+
+test('cli completion: the log size cap keeps a whole record at its edge and drops a cut one', async () => {
+  const cap = 64 * 1024;
+  const line = (record: unknown) => `${JSON.stringify(record)}\n`;
+  const failed = line({ level: 'ERROR', msg: 'Agent execution failed', data: { error: { message: 'Bad Gateway' } } });
+  const finished = line(finishedWith('error'));
+  const pad = (bytes: number) => line({ msg: 'x'.repeat(bytes - line({ msg: '' }).length) });
+  const endOf = (log: string) => withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const dir = await makeConv(home, cwd, 'conv-cap');
+    const baseline = await readCliTurnMarkers(cwd, 'conv-cap');
+    await fs.appendFile(path.join(dir, 'log.jsonl'), log, 'utf8');
+    return (await waitForCliTurnEnd(cwd, 'conv-cap', baseline, undefined, 1_000)).error ?? '';
+  });
+  assert.match(await endOf(pad(500) + failed + pad(cap - failed.length - finished.length) + finished), /Bad Gateway/);
+  // The cap starts right at the quoted marker inside this non-JSON-looking tail.
+  const quoted = 'Agent run cancelled by user"}\n';
+  assert.match(await endOf(`{"msg":"${quoted}${pad(cap - quoted.length - finished.length)}${finished}`), /^FREEBUFF_RUN_FAILED/);
+});
+
+test('cli backend: a CLI that dies after accepting the prompt fails the turn', { timeout: 10_000 }, async () => {
+  await withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    await makeConv(home, cwd, 'conv-died', { messages: [userMsg] });
+    const backend = new CliBackend(cwd);
+    const alive = { id: 'bridge-1', conversationId: 'conv-died', pid: 1234, output: '', screenText: '', exited: false };
+    (backend as unknown as { manager: unknown }).manager = { send: async () => alive, snapshot: () => ({ ...alive, exited: true, exitCode: 1 }), dispose: () => undefined };
+    const result = await backend.sendMessage({ session: { id: 'bridge-1', backend: 'cli', backendSessionId: 'conv-died', cwd }, text: 'hello' });
+    assert.equal(result.state, 'failed');
+    assert.match(result.error ?? '', /^FREEBUFF_CLI_EXITED/);
   });
 });
 
@@ -291,6 +406,30 @@ test('cli startup resumes the paid hour that a closed CLI left behind', { skip: 
   });
 });
 
+test('cli startup replaces a CLI that has exited', { skip: process.platform === 'win32' ? 'the stub CLI needs a POSIX PTY' : false }, async () => {
+  await withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const bin = path.join(home, 'freebuff');
+    await fs.mkdir(cwd);
+    await fs.mkdir(path.join(home, '.config', 'manicode'), { recursive: true });
+    await fs.writeFile(bin, RESUMING_CLI, { mode: 0o755 });
+    const previous = process.env.FREEBUFF_CLI_PATH;
+    process.env.FREEBUFF_CLI_PATH = bin;
+    const manager = new CliPtyManager();
+    try {
+      const { pid } = await manager.start('pty-restart', cwd);
+      process.kill(pid, 'SIGKILL');
+      for (let i = 0; i < 250 && !manager.snapshot('pty-restart').exited; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+      const restarted = await manager.send('pty-restart', 'continue', cwd);
+      assert.notEqual(restarted.pid, pid);
+      assert.equal(restarted.exited, false);
+    } finally {
+      await manager.dispose();
+      if (previous === undefined) delete process.env.FREEBUFF_CLI_PATH; else process.env.FREEBUFF_CLI_PATH = previous;
+    }
+  });
+});
+
 /**
  * Stand-in CLI that creates its own chat, after another CLI in the same project
  * has already written to a newer one. With LAUNCHER=1 it runs the CLI as a child
@@ -343,6 +482,37 @@ for (const { name, env, expected } of [
     });
   });
 }
+
+test('cli backend: a chat found after startup is continued when its CLI is replaced', async () => {
+  await withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const bin = path.join(home, 'freebuff');
+    await fs.mkdir(cwd);
+    await fs.writeFile(bin, '', { mode: 0o755 });
+    const previous = process.env.FREEBUFF_CLI_PATH;
+    process.env.FREEBUFF_CLI_PATH = bin;
+    const backend = new CliBackend(cwd);
+    const continued: unknown[] = [];
+    const snapshot = { id: 'pty', pid: 1, output: '', screenText: '', exited: false };
+    (backend as unknown as { manager: unknown }).manager = {
+      start: async () => snapshot,
+      snapshot: () => snapshot,
+      send: async (_id: string, _text: string, _cwd: string, continueId?: string) => {
+        continued.push(continueId);
+        await makeConv(home, cwd, 'late-chat', { runState: { output: { type: 'lastMessage', value: [{ role: 'assistant', text: 'ok', sentAt: new Date().toISOString() }] } } });
+        return { ...snapshot, conversationId: 'late-chat' };
+      },
+      dispose: () => undefined,
+    };
+    try {
+      const { id } = await backend.createSession({ cwd });
+      for (const text of ['one', 'two']) await backend.sendMessage({ session: { id, backend: 'cli', cwd }, text });
+      assert.deepEqual(continued, [undefined, 'late-chat']);
+    } finally {
+      if (previous === undefined) delete process.env.FREEBUFF_CLI_PATH; else process.env.FREEBUFF_CLI_PATH = previous;
+    }
+  });
+});
 
 test('cli prompt normalization prevents Windows multiline text from becoming Enter key events', () => {
   assert.equal(normalizeCliPrompt('first line\nsecond line\r\nthird line', 'win32'), 'first line second line third line');
