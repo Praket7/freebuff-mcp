@@ -111,6 +111,29 @@ export function cliTerminalIsReady(screen: string): boolean {
 
 export function cliSessionIsOver(text: string): boolean { return CLI_SESSION_OVER.test(text); }
 
+/** The idle gate also logs "session over" during normal startup. Diagnose a
+ * stopped turn only when the gate follows evidence of a submitted run. */
+export function cliTurnSessionEnded(text: string): boolean {
+  let started = false;
+  let ended = false;
+  for (const line of text.split(/\r?\n/)) {
+    let message = line;
+    try {
+      const record = asRecord(JSON.parse(line));
+      if (record) message = [record.msg, record.message].filter((value): value is string => typeof value === 'string').join(' ');
+    } catch { /* also accept human-readable logs */ }
+    if (/\[send-message\] Sending message with sdk run config|\[message-queue\] Processing next message from queue/i.test(message)) {
+      started = true;
+      ended = false;
+    } else if (/\[freebuff-session\] resuming the hour a previous CLI left behind/i.test(message)) {
+      ended = false;
+    } else if (started && cliSessionIsOver(message)) {
+      ended = true;
+    }
+  }
+  return ended;
+}
+
 /**
  * Prepare text for a PTY-backed CLI prompt. ConPTY can surface each LF as an
  * Enter key event instead of preserving a bracketed paste, so Windows prompts
@@ -458,7 +481,7 @@ export async function waitForCliTurnEnd(
     const logText = await readCliLogText(cwd, conversationId, baseline.logBytes, baseline.logMtimeMs);
     const logRateLimit = detectCliRateLimit(logText);
     if (logRateLimit) return { state: 'rate_limited', proven: true, error: logRateLimit };
-    if (cliSessionIsOver(logText)) {
+    if (cliTurnSessionEnded(logText)) {
       return { state: 'failed', proven: true, error: 'FREEBUFF_SESSION_OVER: The Freebuff CLI session has ended and is holding queued messages until it rejoins. Restart or rejoin Freebuff before sending another message.' };
     }
     if (/startAgentRun request failed/i.test(logText) || (getPtyOutput && /Failed to start agent run/i.test(getPtyOutput()))) {

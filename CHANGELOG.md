@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Ignore idle session-over messages until a submitted run has actually started, so a resumed hour can complete normally.
+
 - Keep the unused part of a paid Freebuff hour when a bridge-managed CLI exits. The bridge deleted the `freebuff-live-<pid>.json` file that lets the next CLI resume it, so the next session started another hour.
 - Accept a CLI that resumes such an hour at startup instead of treating it as an ended session.
 

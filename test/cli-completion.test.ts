@@ -179,11 +179,32 @@ test('cli completion: a post-submit session-over log fails instead of waiting fo
     const dir = path.join(home, '.config', 'manicode', 'projects', projectKey(cwd), 'chats', conv);
     const waiting = waitForCliTurnEnd(cwd, conv, baseline, undefined, 3_000);
     await new Promise((resolve) => setTimeout(resolve, 250));
-    await fs.appendFile(path.join(dir, 'log.jsonl'), `${JSON.stringify({ message: '[chat-runtime] Freebuff session over; holding queued messages until rejoin' })}\n`, 'utf8');
+    await fs.appendFile(path.join(dir, 'log.jsonl'), [
+      { msg: '[send-message] Sending message with sdk run config' },
+      { message: '[chat-runtime] Freebuff session over; holding queued messages until rejoin' },
+    ].map((record) => JSON.stringify(record)).join('\n') + '\n', 'utf8');
     const result = await waiting;
     assert.equal(result.state, 'failed');
     assert.equal(result.proven, true);
     assert.match(result.error ?? '', /FREEBUFF_SESSION_OVER/);
+  });
+});
+
+test('cli completion: idle and resumed-hour logs after submit do not preempt a successful turn', async () => {
+  await withHome(async (home) => {
+    const cwd = path.join(home, 'proj');
+    const conv = 'conv-resumed-hour';
+    await makeConv(home, cwd, conv);
+    const baseline = await readCliTurnMarkers(cwd, conv);
+    const dir = path.join(home, '.config', 'manicode', 'projects', projectKey(cwd), 'chats', conv);
+    await fs.appendFile(path.join(dir, 'log.jsonl'), [
+      { msg: '[chat-runtime] Freebuff session over; holding queued messages until rejoin' },
+      { msg: '[freebuff-session] resuming the hour a previous CLI left behind', data: { via: 'crash' } },
+      { msg: '[send-message] Sending message with sdk run config' },
+      { msg: 'Main prompt finished' },
+    ].map((record) => JSON.stringify(record)).join('\n') + '\n');
+    const result = await waitForCliTurnEnd(cwd, conv, baseline, undefined, 2_000);
+    assert.equal(result.state, 'completed');
   });
 });
 
