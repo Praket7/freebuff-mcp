@@ -111,6 +111,29 @@ export function cliTerminalIsReady(screen: string): boolean {
 
 export function cliSessionIsOver(text: string): boolean { return CLI_SESSION_OVER.test(text); }
 
+/** The idle gate also logs "session over" during normal startup. Diagnose a
+ * stopped turn only when the gate follows evidence of a submitted run. */
+export function cliTurnSessionEnded(text: string): boolean {
+  let started = false;
+  let ended = false;
+  for (const line of text.split(/\r?\n/)) {
+    let message = line;
+    try {
+      const record = asRecord(JSON.parse(line));
+      if (record) message = [record.msg, record.message].filter((value): value is string => typeof value === 'string').join(' ');
+    } catch { /* also accept human-readable logs */ }
+    if (/\[send-message\] Sending message with sdk run config|\[message-queue\] Processing next message from queue/i.test(message)) {
+      started = true;
+      ended = false;
+    } else if (/\[freebuff-session\] resuming the hour a previous CLI left behind/i.test(message)) {
+      ended = false;
+    } else if (started && cliSessionIsOver(message)) {
+      ended = true;
+    }
+  }
+  return ended;
+}
+
 /**
  * Prepare text for a PTY-backed CLI prompt. ConPTY can surface each LF as an
  * Enter key event instead of preserving a bracketed paste, so Windows prompts
@@ -123,27 +146,6 @@ export function normalizeCliPrompt(text: string, platform = process.platform): s
   return platformSafe
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u001B]/g, '')
     .replace(/\x1b\[201~/g, ' ');
-}
-
-function cliSessionNeedsRejoin(text: string): boolean {
-  let sawSessionOver = false;
-  let sawCrashResume = false;
-  for (const line of text.split(/\r?\n/)) {
-    let message = line;
-    let via: unknown;
-    try {
-      const record = asRecord(JSON.parse(line));
-      if (record) {
-        message = [record.msg, record.message, record.text].filter((part): part is string => typeof part === 'string').join(' ');
-        via = record.via;
-      }
-    } catch { /* also accept the CLI's human-readable log format */ }
-    if (CLI_SESSION_OVER.test(message)) sawSessionOver = true;
-    if (/resuming the hour a previous CLI left behind/i.test(message) && (
-      via === 'crash' || /via\s*[:=]\s*["']?crash\b/i.test(line)
-    )) sawCrashResume = true;
-  }
-  return sawSessionOver && sawCrashResume;
 }
 
 function cliCandidates(): string[] {
@@ -479,7 +481,7 @@ export async function waitForCliTurnEnd(
     const logText = await readCliLogText(cwd, conversationId, baseline.logBytes, baseline.logMtimeMs);
     const logRateLimit = detectCliRateLimit(logText);
     if (logRateLimit) return { state: 'rate_limited', proven: true, error: logRateLimit };
-    if (cliSessionIsOver(logText)) {
+    if (cliTurnSessionEnded(logText)) {
       return { state: 'failed', proven: true, error: 'FREEBUFF_SESSION_OVER: The Freebuff CLI session has ended and is holding queued messages until it rejoins. Restart or rejoin Freebuff before sending another message.' };
     }
     if (/startAgentRun request failed/i.test(logText) || (getPtyOutput && /Failed to start agent run/i.test(getPtyOutput()))) {
@@ -542,28 +544,24 @@ export class CliPtyManager {
         this.sessions.delete(safeId);
         throw new Error('FREEBUFF_CLI_NOT_READY: the CLI is no longer interactive. Check CLI connectivity, then retry.');
       }
-      await this.assertSessionAvailable(existing);
       return { id: safeId, pid: existing.term.pid, output: existing.output, screenText: existing.screen.text(), exited: existing.exited, exitCode: existing.exitCode };
     }
     const file = await findFreebuffCli();
     if (!file) throw new Error('FREEBUFF_CLI_NOT_INSTALLED');
     const args = ['--cwd', cwd];
     if (continueId) args.push('--continue', assertSafeId(continueId));
-    const priorChatDir = continueId ? await findChatDir(cwd, continueId) : null;
-    const startupLogBytes = priorChatDir ? (await fs.stat(path.join(priorChatDir, 'log.jsonl')).catch(() => null))?.size ?? 0 : 0;
     const startedAt = Date.now();
     let term: pty.IPty;
     try { term = pty.spawn(file, args, { name: 'xterm-256color', cols: 160, rows: 48, cwd, ...(process.platform === 'win32' ? { useConpty: true } : {}), env: { ...process.env, TERM: 'xterm-256color' } }); } catch (error) { throw describePtyLaunchError(error, file, cwd); }
     let resolveExit!: () => void;
     const exitPromise = new Promise<void>((resolve) => { resolveExit = resolve; });
-    const state = { term, cwd, startedAt, conversationId: continueId, startupLogBytes, output: '', screen: new CliTerminalScreen(), exited: false, exitCode: undefined as number | undefined, exitPromise, resolveExit };
+    const state = { term, cwd, startedAt, conversationId: continueId, output: '', screen: new CliTerminalScreen(), exited: false, exitCode: undefined as number | undefined, exitPromise, resolveExit };
     this.sessions.set(safeId, state);
     term.onData((data) => { state.output = (state.output + data).slice(-2_000_000); state.screen.write(data); });
     term.onExit(({ exitCode }) => {
       state.exited = true;
       state.exitCode = exitCode;
       state.resolveExit();
-      void removeManagedCliLease(term.pid);
       const timer = setTimeout(() => { if (this.sessions.get(safeId) === state) this.sessions.delete(safeId); }, 300_000); timer.unref?.();
     });
     const deadline = Date.now() + 12_000;
@@ -582,18 +580,7 @@ export class CliPtyManager {
       throw new Error('FREEBUFF_CLI_NOT_READY: the CLI did not leave its Connecting screen and become interactive within 12 seconds. Check CLI connectivity, then retry.');
     }
     state.conversationId ??= (await findLatestCliConversationId(cwd, startedAt - 1000)) ?? undefined;
-    await this.assertSessionAvailable(state);
     return { id: safeId, conversationId: state.conversationId, pid: term.pid, output: state.output, screenText: state.screen.text(), exited: state.exited, exitCode: state.exitCode };
-  }
-
-  private async assertSessionAvailable(state: { cwd: string; conversationId?: string; startupLogBytes?: number; output: string; screen: CliTerminalScreen }): Promise<void> {
-    const logText = state.conversationId
-      ? await readCliLogText(state.cwd, state.conversationId, state.startupLogBytes ?? 0)
-      : '';
-    const combined = `${state.output}\n${state.screen.text()}\n${logText}`;
-    if (cliSessionNeedsRejoin(combined)) {
-      throw new Error('FREEBUFF_SESSION_OVER: Freebuff has ended the active session and is holding queued messages until it rejoins. Restart or rejoin Freebuff before continuing.');
-    }
   }
 
   async send(id: string, text: string, cwd = process.cwd(), continueId?: string, onBeforeSubmit?: (markers: CliTurnMarkers) => void): Promise<CliSessionSnapshot> {
@@ -602,7 +589,6 @@ export class CliPtyManager {
     const state = this.sessions.get(assertSafeId(id));
     if (!state || state.exited) throw new Error('FREEBUFF_CLI_SESSION_EXITED');
     await new Promise<void>((resolve) => setTimeout(resolve, 300));
-    await this.assertSessionAvailable(state);
     const clean = normalizeCliPrompt(text, this.inputPlatform);
     state.term.write('\x15');
     await new Promise<void>((resolve) => setTimeout(resolve, 50));
@@ -657,6 +643,10 @@ export class CliPtyManager {
     })();
   }
   snapshot(id: string): CliSessionSnapshot { const state = this.sessions.get(assertSafeId(id)); if (!state) throw new Error('FREEBUFF_CLI_SESSION_NOT_FOUND'); return { id: assertSafeId(id), conversationId: state.conversationId, pid: state.term.pid, output: state.output, screenText: state.screen.text(), exited: state.exited, exitCode: state.exitCode }; }
+  /**
+   * Leaves `freebuff-live-<pid>.json` in place: a terminated CLI's paid hour stays
+   * open, and the next CLI resumes it through that file.
+   */
   async dispose(): Promise<void> {
     const sessions = [...this.sessions.values()];
     await Promise.all(sessions.map(async (state) => {
@@ -672,7 +662,6 @@ export class CliPtyManager {
         }
         await waitForPtyExit(state.exitPromise, 1_000);
       }
-      if (state.exited) await removeManagedCliLease(state.term.pid);
     }));
     this.sessions.clear();
   }
@@ -682,11 +671,4 @@ async function waitForPtyExit(exitPromise: Promise<void>, timeoutMs: number): Pr
   let timer: NodeJS.Timeout | undefined;
   await Promise.race([exitPromise, new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); })]);
   if (timer) clearTimeout(timer);
-}
-
-/** Remove only the lease whose filename is owned by this exited PTY child. */
-async function removeManagedCliLease(pid: number): Promise<void> {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return;
-  const leasePath = path.join(os.homedir(), '.config', 'manicode', `freebuff-live-${pid}.json`);
-  await fs.rm(leasePath, { force: true }).catch(() => undefined);
 }
