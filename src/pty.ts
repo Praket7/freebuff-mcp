@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import * as pty from 'node-pty';
-import { assertSafeId } from './security.js';
+import { assertSafeId, redactString } from './security.js';
 
 export interface CliSessionSnapshot { id: string; conversationId?: string; pid: number; output: string; screenText?: string; exited: boolean; exitCode?: number; }
 
@@ -388,8 +388,8 @@ function latestAssistantMessageFromLog(text: string): string | undefined {
   return messages.at(-1);
 }
 
-/** Read a bounded tail or post-baseline append from a conversation log. */
-async function readCliLogText(cwd: string, conversationId: string, fromByte?: number, previousMtimeMs?: number): Promise<string> {
+/** Read a bounded tail of a conversation log, or only what was written after `baseline`. */
+async function readCliLogText(cwd: string, conversationId: string, baseline?: CliTurnMarkers): Promise<string> {
   const dir = await findChatDir(cwd, conversationId);
   if (!dir) return '';
   let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
@@ -397,16 +397,17 @@ async function readCliLogText(cwd: string, conversationId: string, fromByte?: nu
     handle = await fs.open(path.join(dir, 'log.jsonl'), 'r');
     const stat = await handle.stat();
     const maxBytes = 64 * 1024;
-    let start = fromByte === undefined ? Math.max(0, stat.size - maxBytes) : Math.min(fromByte, stat.size);
-    if (fromByte !== undefined && stat.size <= fromByte && previousMtimeMs !== undefined && stat.mtimeMs > previousMtimeMs) {
-      start = Math.max(0, stat.size - maxBytes);
-    }
-    start = Math.max(start, stat.size - maxBytes);
-    const length = Math.max(0, stat.size - start);
-    if (!length) return '';
-    const buffer = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, start);
-    return buffer.subarray(0, bytesRead).toString('utf8');
+    const rewritten = baseline !== undefined && stat.size <= baseline.logBytes && stat.mtimeMs > baseline.logMtimeMs;
+    const start = Math.max(rewritten ? 0 : baseline?.logBytes ?? 0, stat.size - maxBytes);
+    if (stat.size <= start) return '';
+    // Read one byte early to see whether `start` cuts into a record. The tail of
+    // a cut record is not a log line.
+    const from = Math.max(0, start - 1);
+    const buffer = Buffer.alloc(stat.size - from);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, from);
+    let text = buffer.subarray(0, bytesRead).toString('utf8');
+    if (from < start) text = text.includes('\n') ? text.slice(text.indexOf('\n') + 1) : '';
+    return rewritten ? text.split('\n').filter((line) => !baseline.logLines?.has(line)).join('\n') : text;
   } catch {
     return '';
   } finally {
@@ -470,6 +471,8 @@ export interface CliTurnMarkers {
   runStateMtimeMs: number;
   logBytes: number;
   logMtimeMs: number;
+  /** Lines at the end of the log, to tell old records from new ones if the CLI rewrites it. */
+  logLines?: Set<string>;
 }
 
 const NO_MARKERS: CliTurnMarkers = { capturedAtMs: 0, runStateMtimeMs: 0, logBytes: 0, logMtimeMs: 0 };
@@ -490,6 +493,7 @@ export async function readCliTurnMarkers(cwd: string, conversationId: string): P
     runStateMtimeMs: runState?.mtimeMs ?? 0,
     logBytes: log?.size ?? 0,
     logMtimeMs: log?.mtimeMs ?? 0,
+    logLines: new Set((await readCliLogText(cwd, conversationId)).split('\n')),
   };
 }
 
@@ -506,6 +510,80 @@ const CLI_FAILED_STATES = new Set(['error', 'failed']);
 const CLI_WAITING_STATES = new Set(['waiting_for_user', 'waiting', 'waiting_for_input', 'input_required']);
 const CLI_CANCELLED_STATES = new Set(['cancelled', 'canceled']);
 const CLI_DONE_STATES = new Set(['idle', 'completed', 'done', 'closed']);
+
+/**
+ * Real Freebuff turns can run for more than an hour, so this deadline is only a
+ * last resort. Cancellation comes from the caller's AbortSignal. Override it
+ * with FREEBUFF_MCP_CLI_TURN_TIMEOUT_MS.
+ */
+export const DEFAULT_CLI_TURN_TIMEOUT_MS = 24 * 60 * 60_000;
+
+export function cliTurnTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number(env.FREEBUFF_MCP_CLI_TURN_TIMEOUT_MS);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_CLI_TURN_TIMEOUT_MS;
+}
+
+const UNCONFIRMED_TURN: CliTurnEnd = {
+  state: 'waiting_for_user',
+  proven: false,
+  error: 'The CLI turn outcome is unconfirmed: no terminal store transition was observed before the timeout. Poll get_thread/get_turn for the final state instead of assuming completion.',
+};
+
+function cliExited(exitCode?: number): CliTurnEnd {
+  return {
+    state: 'failed',
+    proven: true,
+    error: `FREEBUFF_CLI_EXITED: The Freebuff CLI process ended before the turn finished (exit code ${exitCode ?? 'unknown'}). The work is unfinished; any files already changed remain in place.`,
+  };
+}
+
+const CLI_TURN_FINISHED_PATTERN = /^Main prompt finished\b/i;
+
+interface CliLogRecord { message: string; data?: Record<string, unknown> }
+
+/**
+ * Parse the CLI's own log messages. Tool data, transcripts, and half-written
+ * records are left out: they hold agent-controlled text that can quote any
+ * marker this module looks for.
+ */
+function parseCliLogRecords(text: string): CliLogRecord[] {
+  const records: CliLogRecord[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const record = asRecord(JSON.parse(line));
+      const message = record?.msg ?? record?.message;
+      if (!record || record.role !== undefined || typeof message !== 'string') continue;
+      records.push({ message, ...(asRecord(record.data) ? { data: asRecord(record.data)! } : {}) });
+    } catch {
+      if (!line.trimStart().startsWith('{')) records.push({ message: line });
+    }
+  }
+  return records;
+}
+
+/** Explain a run the CLI finished with an error, using its own log records. */
+function cliRunFailure(records: CliLogRecord[]): CliTurnEnd {
+  if (records.some((record) => /^Agent run cancelled by user\b/i.test(record.message))) return { state: 'cancelled', proven: true };
+  const error = asRecord(records.filter((record) => /^Agent execution failed\b/i.test(record.message)).at(-1)?.data?.error);
+  let detail = typeof error?.message === 'string' ? error.message : undefined;
+  let code: unknown;
+  try {
+    const body = asRecord(typeof error?.responseBody === 'string' ? JSON.parse(error.responseBody) : error?.responseBody);
+    if (typeof body?.message === 'string') detail = body.message;
+    code = body?.error;
+  } catch { /* keep the transport message */ }
+  detail = redactString(detail ?? 'The Freebuff CLI ended the run with an error.').slice(0, 600);
+  const sessionEnded = code === 'waiting_room_required' || code === 'session_superseded' || code === 'session_expired'
+    || records.some((record) => /^Free session ended\b/i.test(record.message));
+  return {
+    state: 'failed',
+    proven: true,
+    error: sessionEnded
+      ? `FREEBUFF_SESSION_ENDED: ${detail} The work is unfinished; any files already changed remain in place.`
+      : `FREEBUFF_RUN_FAILED: ${detail}`,
+  };
+}
 
 async function sleepInterruptible(ms: number, signal?: AbortSignal): Promise<void> {
   // No unref(): this timer IS the wait (completion/cancellation proof). An
@@ -535,14 +613,17 @@ async function sleepInterruptible(ms: number, signal?: AbortSignal): Promise<voi
  * post-submit Main prompt finished log marker.
  * - Timeout returns unproven `waiting_for_user`, never `completed`.
  * - Abort returns `cancelled`, never `completed`.
+ * - A run that ends in an error, or a CLI process that exits without a stored
+ *   result, returns `failed`.
  */
 export async function waitForCliTurnEnd(
   cwd: string,
   conversationId: string,
   baseline: CliTurnMarkers,
   signal?: AbortSignal,
-  timeoutMs = 15 * 60_000,
-  getPtyOutput?: () => string
+  timeoutMs = cliTurnTimeoutMs(),
+  getPtyOutput?: () => string,
+  getExit?: () => { exitCode?: number } | undefined,
 ): Promise<CliTurnEnd> {
   const deadline = Date.now() + Math.max(1_000, timeoutMs);
   let sawActive = false;
@@ -550,21 +631,19 @@ export async function waitForCliTurnEnd(
     if (signal?.aborted) return { state: 'cancelled', proven: true };
     const rateLimit = detectCliRateLimit(getPtyOutput?.() ?? '');
     if (rateLimit) return { state: 'rate_limited', proven: true, error: rateLimit };
-    if (Date.now() >= deadline) {
-      return {
-        state: 'waiting_for_user',
-        proven: false,
-        error: 'The CLI turn outcome is unconfirmed: no terminal store transition was observed before the timeout. Poll get_thread/get_turn for the final state instead of assuming completion.',
-      };
-    }
+    // Observe the exit before reading the store, so a turn that finished just
+    // before the process ended is still reported from its stored result.
+    const exit = getExit?.();
     const dir = await findChatDir(cwd, conversationId);
     if (!dir) {
+      if (exit) return cliExited(exit.exitCode);
+      if (Date.now() >= deadline) return { ...UNCONFIRMED_TURN };
       await sleepInterruptible(500, signal);
       continue;
     }
     const state = await readCliRunState(dir);
     const turnState = cliTurnStateString(state)?.toLowerCase();
-    const logText = await readCliLogText(cwd, conversationId, baseline.logBytes, baseline.logMtimeMs);
+    const logText = await readCliLogText(cwd, conversationId, baseline);
     const logRateLimit = detectCliRateLimit(logText);
     if (logRateLimit) return { state: 'rate_limited', proven: true, error: logRateLimit };
     if (cliTurnSessionEnded(logText)) {
@@ -577,6 +656,9 @@ export async function waitForCliTurnEnd(
         error: 'Freebuff CLI failed to start the agent run (startAgentRun request failed). Check network connectivity or retry.',
       };
     }
+    const records = parseCliLogRecords(logText);
+    const finished = records.filter((record) => CLI_TURN_FINISHED_PATTERN.test(record.message)).at(-1);
+    if (finished?.data?.outputType === 'error') return cliRunFailure(records);
     const [runStateStat, logStat] = await Promise.all([
       fs.stat(path.join(dir, 'run-state.json')).catch(() => null),
       fs.stat(path.join(dir, 'log.jsonl')).catch(() => null),
@@ -592,10 +674,10 @@ export async function waitForCliTurnEnd(
         ? currentAssistantSentAt > baseline.assistantSentAtMs
         : currentAssistantSentAt >= baseline.capturedAtMs
     );
-    if (freshAssistantMessage || (/Main prompt finished/i.test(logText) && progressed)) {
+    if (freshAssistantMessage || (finished && progressed)) {
       const assistantMessage = freshAssistantMessage
         ? cliAssistantMessage(state)
-        : latestAssistantMessageFromLog(await readCliLogText(cwd, conversationId, baseline.logBytes, baseline.logMtimeMs)) ?? cliAssistantMessage(state);
+        : latestAssistantMessageFromLog(await readCliLogText(cwd, conversationId, baseline)) ?? cliAssistantMessage(state);
       return { state: 'completed', proven: true, ...(assistantMessage ? { assistantMessage } : {}) };
     }
     if (turnState && CLI_ACTIVE_STATES.has(turnState)) sawActive = true;
@@ -606,12 +688,16 @@ export async function waitForCliTurnEnd(
     if (turnState && CLI_CANCELLED_STATES.has(turnState) && (progressed || sawActive)) {
       return { state: 'cancelled', proven: true };
     }
-    if (turnState && CLI_WAITING_STATES.has(turnState) && (progressed || sawActive)) {
-      return { state: 'waiting_for_user', proven: true };
-    }
     if (turnState && CLI_DONE_STATES.has(turnState) && (progressed || sawActive)) {
       return { state: 'completed', proven: true };
     }
+    if (exit) return cliExited(exit.exitCode);
+    // The CLI exited during this poll, so read the store once more.
+    if (getExit?.()) continue;
+    if (turnState && CLI_WAITING_STATES.has(turnState) && (progressed || sawActive)) {
+      return { state: 'waiting_for_user', proven: true };
+    }
+    if (Date.now() >= deadline) return { ...UNCONFIRMED_TURN };
     await sleepInterruptible(1_000, signal);
   }
 }
@@ -621,11 +707,14 @@ export class CliPtyManager {
   constructor(private readonly inputPlatform = process.platform) {}
   async start(id: string, cwd: string, continueId?: string): Promise<CliSessionSnapshot> {
     const safeId = assertSafeId(id);
-    const existing = this.sessions.get(safeId);
-    if (existing?.exited) { this.sessions.delete(safeId); }
+    let existing = this.sessions.get(safeId);
+    if (existing?.exited) {
+      this.sessions.delete(safeId);
+      existing = undefined;
+    }
     if (this.sessions.size >= 16 && !existing) throw new Error('FREEBUFF_CLI_SESSION_LIMIT');
     if (existing) {
-      if (!existing.exited && !cliTerminalIsReady(existing.screen.text())) {
+      if (!cliTerminalIsReady(existing.screen.text())) {
         this.kill(safeId);
         this.sessions.delete(safeId);
         throw new Error('FREEBUFF_CLI_NOT_READY: the CLI is no longer interactive. Check CLI connectivity, then retry.');

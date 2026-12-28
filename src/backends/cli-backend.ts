@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { CliPtyManager, detectCliRateLimit, cliConversationExists, findFreebuffCli, findLatestCliConversationId, readCliConversationMessages, readCliConversationSnapshot, readCliRunState, cliTurnStateString, findChatDir, waitForCliTurnEnd, type CliTurnMarkers } from '../pty.js';
+import { CliPtyManager, cliTurnTimeoutMs, detectCliRateLimit, cliConversationExists, findFreebuffCli, findLatestCliConversationId, readCliConversationMessages, readCliConversationSnapshot, readCliRunState, cliTurnStateString, findChatDir, waitForCliTurnEnd, type CliTurnMarkers } from '../pty.js';
 import { assertSafeId, redact, redactString } from '../security.js';
 import { CliChatStreamer } from '../monitor/cli-chat-stream.js';
 import { BackendCapabilities, BackendEventInput, BackendSession, BackendTurnResult, BridgeError, ErrorCodes, FreebuffBackend } from '../bridge/types.js';
@@ -156,11 +156,20 @@ export class CliBackend implements FreebuffBackend {
     let baseline: CliTurnMarkers = { capturedAtMs: startedAt, runStateMtimeMs: 0, logBytes: 0, logMtimeMs: 0 };
     this.pending.set(turnKey, { text, startedAt, outputMarker: outputBefore, onEvent, signal });
     try {
-      const snapshot = await this.manager.send(session.id, text, session.cwd, conversationId, (markers) => { baseline = markers; });
+      const snapshot = await this.manager.send(session.id, text, session.cwd, conversationId, (markers) => {
+        baseline = markers;
+        // Sending can start a new CLI, whose output starts from zero.
+        try { outputBefore = this.manager.snapshot(session.id).output.length; } catch { /* the CLI has exited */ }
+      });
       // A completed send proves the PTY is (or was) signed in: start() throws
       // FREEBUFF_CLI_NOT_AUTHENTICATED before any send when it is not.
       this.authVerified = true;
       const activeConvId = conversationId ?? snapshot.conversationId;
+      // A chat found only now must still be continued if this CLI is replaced.
+      if (state && activeConvId && !state.backendSessionId) {
+        state.backendSessionId = activeConvId;
+        this.registerConversationRoot(activeConvId, session.cwd);
+      }
       // Stream live chat activity (user prompt, assistant text, tool calls,
       // commands, file changes, test runs) from chat-messages.json while the
       // turn executes rather than waiting until completion.
@@ -174,9 +183,9 @@ export class CliBackend implements FreebuffBackend {
       let turnEnd;
       try {
         turnEnd = activeConvId
-          ? await waitForCliTurnEnd(session.cwd, activeConvId, baseline, signal, 15 * 60_000, () => {
+          ? await waitForCliTurnEnd(session.cwd, activeConvId, baseline, signal, cliTurnTimeoutMs(), () => {
             return this.readSubmissionTail(session.id, outputBefore);
-          })
+          }, () => this.readExit(session.id))
           : await this.waitForCliSubmissionWithoutConversation(session.id, signal);
       } finally {
         await streamer.stopAndFlush();
@@ -195,13 +204,11 @@ export class CliBackend implements FreebuffBackend {
         const ptyOutput = currentOutput.slice(outputBefore);
         this.emitPtyProgress(session, ptyOutput, onEvent);
       }
-      const exited = snapshot.exited;
-      const finalState = exited ? 'failed' : turnEnd.state;
       return {
         ...(activeConvId ? { backendTurnId: activeConvId } : {}),
-        state: finalState,
-        result: redact({ output: turnEnd.assistantMessage?.slice(-20_000) ?? '', conversationId: activeConvId, pid: snapshot.pid, completionProven: turnEnd.proven, ...(exited ? { exitCode: snapshot.exitCode } : {}) }),
-        ...(exited ? { error: `Freebuff CLI exited with code ${snapshot.exitCode ?? 'unknown'}.` } : turnEnd.error ? { error: turnEnd.error } : {}),
+        state: turnEnd.state,
+        result: redact({ output: turnEnd.assistantMessage?.slice(-20_000) ?? '', conversationId: activeConvId, pid: snapshot.pid, completionProven: turnEnd.proven }),
+        ...(turnEnd.error ? { error: turnEnd.error } : {}),
       };
     } catch (error) {
       return this.rethrowCliError(error);
@@ -227,6 +234,16 @@ export class CliBackend implements FreebuffBackend {
       await new Promise((resolve) => setTimeout(resolve, 100));
     } while (true);
     return { state: 'failed', proven: false, error: 'No conversation id was created and the CLI did not acknowledge the submitted prompt. Check the Freebuff CLI screen for a session, quota, or sign-in message, then retry after resolving it.' };
+  }
+
+  /** The exit of this session's CLI process, or undefined while it is running. */
+  private readExit(sessionId: string): { exitCode?: number } | undefined {
+    try {
+      const { exited, exitCode } = this.manager.snapshot(sessionId);
+      return exited ? { exitCode } : undefined;
+    } catch {
+      return {};
+    }
   }
 
   private readSubmissionTail(sessionId: string, fromOutput = 0): string {

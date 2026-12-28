@@ -3,6 +3,9 @@
 ## 0.2.9 (2026-12-28)
 
 - Match each CLI session to its own chat by process id. The bridge used the newest chat in the project, so two CLIs in one folder could report each other's output or completion.
+- Fail a CLI turn when the CLI process exits, when its Freebuff session ends partway, or when the run ends in an error. These turns were reported as still running or as completed. The next prompt in that session starts a new CLI.
+- End the turn as `cancelled` when `stop_thread` stops it.
+- Raise the CLI turn limit from 15 minutes to 24 hours, and add `FREEBUFF_MCP_CLI_TURN_TIMEOUT_MS` to change it. Turns that ran longer were reported as `waiting_for_user` while still working.
 
 - Ignore idle session-over messages until a submitted run has actually started, so a resumed hour can complete normally.
 

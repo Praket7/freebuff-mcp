@@ -128,6 +128,30 @@ test('write tools reject conflicting bridge and backend identities', async () =>
   assert.equal(resume.structuredContent?.code, 'FREEBUFF_INVALID_INPUT');
 });
 
+test('stop_thread ends the active turn as cancelled when stopping makes the backend exit', async () => {
+  let exit!: (result: { state: 'failed'; error: string }) => void;
+  let stops = 0;
+  const backend = {
+    kind: 'cli' as const,
+    createSession: async ({ cwd }: { cwd: string }) => ({ id: 'bridge-session', backend: 'cli' as const, backendSessionId: 'conv-a', cwd }),
+    sendMessage: () => new Promise((resolve) => { exit = resolve; }),
+    stop: async () => { stops += 1; exit({ state: 'failed', error: 'FREEBUFF_CLI_EXITED' }); },
+    dispose: () => undefined,
+  } as unknown as FreebuffBackend;
+  const sessions = new SessionManager(backend);
+  const session = await sessions.createSession({ cwd: '/tmp/project' });
+  const server = createV2ServerFromAdapter({ backend: backend as unknown as CompositeBackend, sessions, turns: new TurnManager(sessions) });
+  const ctx = { mcpReq: { _meta: {}, signal: new AbortController().signal, notify: async () => undefined } };
+  const sent = await toolOf(server, 'send_message').handler({ sessionId: session.id, text: 'do work' }, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const stopped = await toolOf(server, 'stop_thread').handler({ sessionId: session.id }, ctx);
+  assert.equal(stopped.structuredContent?.ok, true);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const turn = await toolOf(server, 'get_turn').handler({ turnId: sent.structuredContent?.turnId }, ctx);
+  assert.equal((turn.structuredContent as any)?.state ?? (turn.structuredContent as any)?.turn?.state, 'cancelled', JSON.stringify(turn.structuredContent));
+  assert.equal(stops, 1);
+});
+
 test('published input schemas reject conflicting or missing identities before handlers run', () => {
   const tools = (createV2ServerFromAdapter(makeAdapter()) as any)._registeredTools;
   assert.equal(tools.send_message.inputSchema.safeParse({ text: 'go', sessionId: 's1', threadId: 't1' }).success, false);
