@@ -186,11 +186,12 @@ export class CliBackend implements FreebuffBackend {
         turnEnd = activeConvId
           ? await waitForCliTurnEnd(session.cwd, activeConvId, baseline, signal, cliTurnTimeoutMs(), readScreen, () => this.readExit(session.id))
           : await this.waitForCliSubmissionWithoutConversation(session.id, signal);
+        // Stop an unstarted prompt before flushing the stream. It must not
+        // become admitted while the flush is in progress.
+        if (turnEnd.unstarted) this.manager.kill(session.id);
       } finally {
         await streamer.stopAndFlush();
       }
-      // This turn is reported as over, so the CLI must not run the prompt later.
-      if (turnEnd.unstarted) this.manager.kill(session.id);
       if (turnEnd.assistantMessage && !streamer.hasEmittedAssistantText(turnEnd.assistantMessage) && onEvent) {
         void onEvent({
           ...(activeConvId ? { threadId: activeConvId } : {}),
