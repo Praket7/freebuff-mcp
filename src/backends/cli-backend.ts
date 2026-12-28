@@ -18,10 +18,11 @@ interface PendingTurn {
 /**
  * CLI PTY backend — the fallback, not the primary architecture.
  *
- * Identity safety: new sessions are created SERIALLY per project so that
- * "most recently modified chat directory" can never be misattributed between
- * concurrent runs. `--continue` only ever receives a conversation id that has
- * been verified to exist in the CLI chat store.
+ * Identity safety: a new conversation is matched to the pid of the CLI process
+ * that created it, so CLIs sharing a project folder, including those run by
+ * other bridge processes, cannot be mistaken for each other. `--continue` only
+ * ever receives a conversation id that has been verified to exist in the CLI
+ * chat store.
  */
 export class CliBackend implements FreebuffBackend {
   readonly kind = 'cli' as const;
@@ -101,8 +102,7 @@ export class CliBackend implements FreebuffBackend {
 
   async createSession({ cwd, continueBackendId }: { cwd: string; continueBackendId?: string }): Promise<BackendSession> {
     const key = this.projectKey(cwd);
-    // Serialize session creation per project: concurrent creates would race on
-    // "latest conversation" discovery and could misattribute identity.
+    // Start one CLI at a time per project.
     const existing = this.createLocks.get(key);
     const creation = (async (): Promise<BackendSession> => {
       await existing?.catch(() => undefined);
@@ -115,11 +115,9 @@ export class CliBackend implements FreebuffBackend {
       const bridgeId = randomUUID();
       const startedAt = Date.now();
       this.knownRoots.add(cwd);
-      try { await this.manager.start(bridgeId, cwd, continueBackendId); } catch (error) { return this.rethrowCliError(error); }
-      // After a managed start, correlate the created conversation. Because
-      // creation is serialized per project, the newest chat directory is
-      // unambiguous here.
-      const conversationId = continueBackendId ?? (await findLatestCliConversationId(cwd, startedAt - 1000)) ?? undefined;
+      let started;
+      try { started = await this.manager.start(bridgeId, cwd, continueBackendId); } catch (error) { return this.rethrowCliError(error); }
+      const conversationId = continueBackendId ?? started.conversationId;
       if (conversationId) this.registerConversationRoot(conversationId, cwd);
       // manager.start() returning means the readiness prompt was observed and
       // the signed-in checks passed: authentication is now proven, not assumed.

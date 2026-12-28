@@ -32,7 +32,7 @@ The canonical layer is the ONLY implementation: MCP v2, legacy MCP v1 (`mcp.ts`)
 
 - `BridgeSession.id` / `BridgeTurn.id` are bridge-generated UUIDs.
 - `backendSessionId` / `backendTurnId` hold the REAL Freebuff identity (Desktop thread id, CLI conversation id). They are never assumed to equal the bridge ids.
-- Bridge ids are never passed to Freebuff as conversation ids. `--continue` receives only ids verified to exist in the CLI chat store; new CLI session creation is serialized per project so "latest chat directory" is unambiguous.
+- Bridge ids are never passed to Freebuff as conversation ids. `--continue` receives only ids verified to exist in the CLI chat store; a new conversation is matched to the process id of the CLI that created it.
 
 ## Backend selection (deterministic)
 

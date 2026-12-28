@@ -2,6 +2,8 @@
 
 ## 0.2.9 (2026-12-28)
 
+- Match each CLI session to its own chat by process id. The bridge used the newest chat in the project, so two CLIs in one folder could report each other's output or completion.
+
 - Ignore idle session-over messages until a submitted run has actually started, so a resumed hour can complete normally.
 
 - Keep the unused part of a paid Freebuff hour when a bridge-managed CLI exits. The bridge deleted the `freebuff-live-<pid>.json` file that lets the next CLI resume it, so the next session started another hour.

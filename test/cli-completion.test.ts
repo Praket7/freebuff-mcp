@@ -291,6 +291,59 @@ test('cli startup resumes the paid hour that a closed CLI left behind', { skip: 
   });
 });
 
+/**
+ * Stand-in CLI that creates its own chat, after another CLI in the same project
+ * has already written to a newer one. With LAUNCHER=1 it runs the CLI as a child
+ * process, as the npm `freebuff` command does.
+ */
+const CHAT_CLI = `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+if (process.env.LAUNCHER) {
+  const env = { ...process.env };
+  delete env.LAUNCHER;
+  const child = require('node:child_process').spawn(process.execPath, process.argv.slice(1), { stdio: 'inherit', env });
+  process.on('SIGTERM', () => { child.kill(); process.exit(); });
+} else {
+  const chats = process.env.FAKE_CHATS;
+  const write = (id, pid) => {
+    fs.mkdirSync(path.join(chats, id), { recursive: true });
+    fs.appendFileSync(path.join(chats, id, 'log.jsonl'), JSON.stringify({ pid, msg: 'Enhanced CLI fingerprint generated successfully' }) + '\\n');
+  };
+  process.stdout.write('Enter a coding task or / for commands\\r\\n');
+  if (process.env.OWN_CHAT_DELAY) setTimeout(() => write('own-chat', process.pid), Number(process.env.OWN_CHAT_DELAY));
+  setInterval(() => write('neighbour-chat', 1), 20);
+}
+`;
+
+for (const { name, env, expected } of [
+  { name: 'finds its own chat when it appears late', env: { OWN_CHAT_DELAY: '2500' }, expected: 'own-chat' },
+  { name: 'finds its own chat behind the npm launcher', env: { OWN_CHAT_DELAY: '200', LAUNCHER: '1' }, expected: 'own-chat' },
+  { name: 'reports no chat rather than another CLI\'s', env: {}, expected: undefined },
+]) {
+  test(`cli startup beside a busy CLI in the same project ${name}`, { skip: process.platform === 'win32' ? 'the stub CLI needs a POSIX PTY' : false }, async () => {
+    await withHome(async (home) => {
+      const cwd = path.join(home, 'proj');
+      const bin = path.join(home, 'freebuff');
+      await fs.mkdir(cwd);
+      await fs.writeFile(bin, CHAT_CLI, { mode: 0o755 });
+      const overrides: Record<string, string> = { ...env, FREEBUFF_CLI_PATH: bin, FAKE_CHATS: path.join(home, '.config', 'manicode', 'projects', projectKey(cwd), 'chats') };
+      const previous = Object.keys(overrides).map((key) => [key, process.env[key]] as const);
+      Object.assign(process.env, overrides);
+      const manager = new CliPtyManager();
+      try {
+        assert.equal((await manager.start('pty-own-chat', cwd)).conversationId, expected);
+        if (!expected) {
+          await assert.rejects(() => manager.send('pty-own-chat', 'must not be submitted', cwd), /FREEBUFF_CLI_CHAT_NOT_IDENTIFIED/);
+        }
+      } finally {
+        await manager.dispose();
+        for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    });
+  });
+}
+
 test('cli prompt normalization prevents Windows multiline text from becoming Enter key events', () => {
   assert.equal(normalizeCliPrompt('first line\nsecond line\r\nthird line', 'win32'), 'first line second line third line');
   assert.equal(normalizeCliPrompt('first line\nsecond line', 'darwin'), 'first line\nsecond line');
