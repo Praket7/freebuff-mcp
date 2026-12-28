@@ -333,6 +333,9 @@ for (const { name, env, expected } of [
       const manager = new CliPtyManager();
       try {
         assert.equal((await manager.start('pty-own-chat', cwd)).conversationId, expected);
+        if (!expected) {
+          await assert.rejects(() => manager.send('pty-own-chat', 'must not be submitted', cwd), /FREEBUFF_CLI_CHAT_NOT_IDENTIFIED/);
+        }
       } finally {
         await manager.dispose();
         for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;

@@ -202,7 +202,7 @@ async function cliLogOwnerPid(logFile: string): Promise<number | undefined> {
   return undefined;
 }
 
-/** Parent pid of every running process. Not available on Windows. */
+/** Parent pid of running processes. Failure leaves descendants unverified. */
 async function readParentPids(): Promise<Map<number, number>> {
   const parents = new Map<number, number>();
   if (process.platform === 'linux') {
@@ -214,7 +214,17 @@ async function readParentPids(): Promise<Map<number, number>> {
       const parent = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
       if (parent) parents.set(Number(entry), parent);
     }
-  } else if (process.platform !== 'win32') {
+  } else if (process.platform === 'win32') {
+    const command = 'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress';
+    const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { timeout: 3000, maxBuffer: 4 * 1024 * 1024 }).catch(() => ({ stdout: '' }));
+    try {
+      const parsed: unknown = JSON.parse(stdout);
+      for (const item of Array.isArray(parsed) ? parsed : [parsed]) {
+        const row = asRecord(item);
+        if (typeof row?.ProcessId === 'number' && typeof row.ParentProcessId === 'number') parents.set(row.ProcessId, row.ParentProcessId);
+      }
+    } catch { /* PowerShell unavailable or incomplete output */ }
+  } else {
     const { stdout } = await promisify(execFile)('ps', ['-A', '-o', 'pid=,ppid='], { timeout: 2000, maxBuffer: 2 * 1024 * 1024 }).catch(() => ({ stdout: '' }));
     for (const line of stdout.split('\n')) {
       const [pid, parent] = line.trim().split(/\s+/).map(Number);
@@ -229,7 +239,7 @@ async function readParentPids(): Promise<Map<number, number>> {
  * share a project folder, so the most recently modified chat may belong to
  * another one. Every CLI log record carries the pid of the process that wrote
  * it, so match on that and never guess. The npm `freebuff` command runs the CLI
- * as a child process, so descendants of `cliPid` count too (except on Windows).
+ * as a child process, so verified descendants of `cliPid` count too.
  * The mtime floor skips chats from before this CLI started, whose pid may have
  * been reused.
  */
@@ -250,7 +260,11 @@ export async function findCliConversationIdByPid(cwd: string, cliPid: number, mi
   if (!owners.size) return null;
   const parents = await readParentPids();
   for (const [pid, id] of owners) {
-    for (let parent = parents.get(pid); parent && parent > 1; parent = parents.get(parent)) if (parent === cliPid) return id;
+    const visited = new Set<number>();
+    for (let parent = parents.get(pid); parent && parent > 1 && !visited.has(parent); parent = parents.get(parent)) {
+      if (parent === cliPid) return id;
+      visited.add(parent);
+    }
   }
   return null;
 }
@@ -672,6 +686,7 @@ export class CliPtyManager {
     state.term.write('\x15');
     await new Promise<void>((resolve) => setTimeout(resolve, 50));
     state.conversationId ??= (await findCliConversationIdByPid(cwd, state.term.pid, state.startedAt - 1000)) ?? undefined;
+    if (!state.conversationId) throw new Error('FREEBUFF_CLI_CHAT_NOT_IDENTIFIED: The bridge could not verify this CLI process’s conversation. No prompt was submitted. Check the CLI log and retry.');
     const baseline = state.conversationId
       ? await readCliTurnMarkers(cwd, state.conversationId).catch(() => ({ capturedAtMs: Date.now(), runStateMtimeMs: 0, logBytes: 0, logMtimeMs: 0 }))
       : { capturedAtMs: Date.now(), runStateMtimeMs: 0, logBytes: 0, logMtimeMs: 0 };
