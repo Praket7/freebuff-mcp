@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.9 (2026-12-28)
 
 - Ignore idle session-over messages until a submitted run has actually started, so a resumed hour can complete normally.
 
