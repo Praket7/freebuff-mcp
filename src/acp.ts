@@ -1,5 +1,5 @@
 import { Readable, Writable } from 'node:stream';
-import { agent, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
+import { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
 import { randomUUID } from 'node:crypto';
 // The ACP request context carries `params` and an `AgentContext` client. The
 // client exposes notify(method, params); use CLIENT_METHODS.session_update.
@@ -11,13 +11,16 @@ import { CompositeBackend } from './backends/backend.js';
 import { SessionManager } from './bridge/session-manager.js';
 import { TurnManager } from './bridge/turn-manager.js';
 import { isTerminalTurnState } from './bridge/types.js';
+import { AcpTurnStream } from './acp-updates.js';
 import { VERSION } from './version.js';
 
 interface AcpSession {
-  bridgeSessionId: string;
-  threadId: string;
+  /** Set by the first prompt, which starts the backend session. */
+  bridgeSessionId?: string;
+  starting?: Promise<void>;
   cwd: string;
-  controller: AbortController;
+  /** One per open prompt: several can wait for the same session start. */
+  prompts: Set<AbortController>;
   createdAt: number;
 }
 
@@ -25,11 +28,15 @@ interface AcpSession {
 const ACP_SESSION_TTL_MS = 24 * 60 * 60_000;
 const ACP_SESSION_MAX = 500;
 
+function abortPrompts(session: AcpSession | undefined): void {
+  for (const controller of session?.prompts ?? []) controller.abort();
+}
+
 function pruneAcpSessions(acpSessions: Map<string, AcpSession>): void {
   const now = Date.now();
   for (const [id, session] of acpSessions) {
     if (now - session.createdAt > ACP_SESSION_TTL_MS) {
-      session.controller.abort();
+      abortPrompts(session);
       acpSessions.delete(id);
     }
   }
@@ -37,7 +44,7 @@ function pruneAcpSessions(acpSessions: Map<string, AcpSession>): void {
   while (acpSessions.size > ACP_SESSION_MAX) {
     const oldest = acpSessions.keys().next();
     if (oldest.done) break;
-    acpSessions.get(oldest.value)?.controller.abort();
+    abortPrompts(acpSessions.get(oldest.value));
     acpSessions.delete(oldest.value);
   }
 }
@@ -54,8 +61,9 @@ function pruneAcpSessions(acpSessions: Map<string, AcpSession>): void {
  * - Progress reads use an advancing cursor (never afterSequence=0 loops).
  * - Assistant text comes from structured assistant deltas/messages only; no
  *   fabricated text, no duplicated accumulation of cumulative snapshots.
+ * - Tool calls and commands are sent as they start and finish.
  * - Only implemented capabilities are advertised (loadSession is NOT).
- * - Infrastructure failures are reported as errors, not model refusals.
+ * - A turn that fails or does not finish is a prompt error, never `end_turn`.
  */
 export async function runAcp(): Promise<void> {
   const backend = new CompositeBackend();
@@ -73,18 +81,18 @@ export async function runAcp(): Promise<void> {
       },
     }))
     .onRequest(methods.agent.session.new, async ({ params }: NewSessionContext) => {
-      // Create a real backend-backed session (Desktop thread or CLI
-      // conversation). Bridge identity differs from backend identity.
-      const session = await sessions.createSession({ cwd: params.cwd });
+      // Clients also open sessions only to check that the agent works, so
+      // nothing starts in Freebuff before the first prompt.
       const sessionId = randomUUID();
       pruneAcpSessions(acpSessions);
-      acpSessions.set(sessionId, { bridgeSessionId: session.id, threadId: session.backendSessionId ?? session.id, cwd: params.cwd, controller: new AbortController(), createdAt: Date.now() });
+      acpSessions.set(sessionId, { cwd: params.cwd, prompts: new Set(), createdAt: Date.now() });
       return { sessionId };
     })
     .onNotification(methods.agent.session.cancel, async ({ params }: SessionIdContext) => {
       const session = acpSessions.get(params.sessionId);
       if (!session) return;
-      session.controller.abort();
+      abortPrompts(session);
+      if (!session.bridgeSessionId) return;
       const outcome = await turns.cancelTurn(session.bridgeSessionId).catch(() => undefined);
       // A cancel notification carries no response channel, so an unconfirmed
       // backend stop is surfaced as a process diagnostic instead of silence.
@@ -95,69 +103,52 @@ export async function runAcp(): Promise<void> {
     .onRequest(methods.agent.session.close, async ({ params }: SessionIdContext) => {
       const session = acpSessions.get(params.sessionId);
       if (session) {
-        session.controller.abort();
-        await turns.cancelTurn(session.bridgeSessionId).catch(() => undefined);
+        abortPrompts(session);
+        if (session.bridgeSessionId) await turns.cancelTurn(session.bridgeSessionId).catch(() => undefined);
         acpSessions.delete(params.sessionId);
       }
       return {};
     })
     .onRequest(methods.agent.session.prompt, async ({ params, client }: PromptContext) => {
       const acpSession = acpSessions.get(params.sessionId);
-      if (!acpSession) throw new Error('ACP session not found');
-      acpSession.controller = new AbortController();
+      if (!acpSession) throw new RequestError(-32602, 'ACP session not found');
+      const controller = new AbortController();
+      acpSession.prompts.add(controller);
       const promptText = (params.prompt ?? []).filter((block: { type?: string }) => block?.type === 'text').map((block: { text?: string }) => block.text ?? '').join('\n');
 
-      const session = sessions.getSession(acpSession.bridgeSessionId);
-      if (!session) throw new Error('ACP session lost');
-      const threadKey = session.backendSessionId ?? session.id;
-
-      // Stream structured assistant deltas/messages from the shared event
-      // store with an advancing cursor. Cumulative snapshots are not re-sent.
-      let cursor = 0;
-      const unsubscribe = sessions.events.subscribe((threadId) => {
-        if (threadId !== threadKey) return;
-        const page = sessions.events.read({ threadId: threadKey, afterSequence: cursor, limit: 100 });
-        for (const event of page.events) {
-          cursor = Math.max(cursor, event.sequence);
-          if (event.type === 'assistant_delta' || event.type === 'assistant_message') {
-            if (event.message) {
-              void Promise.resolve(client.notify(CLIENT_METHODS.session_update, { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: event.message } } })).catch(() => undefined);
-            }
-          }
-        }
-      });
-
-      const handle = sessions.startTurn(acpSession.bridgeSessionId, { text: promptText, signal: acpSession.controller.signal });
-      sessions.registerController(handle.turn.id, acpSession.controller);
+      let failure: string;
       try {
-        const turn = await handle.done;
-        // Drain any final events that arrived between the last subscription
-        // callback and terminal state.
-        const finalPage = sessions.events.read({ threadId: threadKey, afterSequence: cursor, limit: 100 });
-        for (const event of finalPage.events) {
-          if ((event.type === 'assistant_delta' || event.type === 'assistant_message') && event.message) {
-            await client.notify(CLIENT_METHODS.session_update, { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: event.message } } }).catch(() => undefined);
-          }
+        // A real Desktop thread or CLI conversation. Its identity differs from
+        // the bridge session's and from the ACP session's.
+        if (!acpSession.bridgeSessionId) {
+          await (acpSession.starting ??= sessions.createSession({ cwd: acpSession.cwd })
+            .then((session) => { acpSession.bridgeSessionId = session.id; })
+            .finally(() => { acpSession.starting = undefined; }));
         }
+        const bridgeSessionId = acpSession.bridgeSessionId!;
+        // The client was told that a waiting turn is over, so a new prompt replaces it.
+        const previous = sessions.getSession(bridgeSessionId)?.activeTurnId;
+        if (previous && sessions.getTurn(previous)?.state === 'waiting_for_user') await turns.cancelTurn(bridgeSessionId);
+        if (controller.signal.aborted) return { stopReason: 'cancelled' as const };
+        const handle = sessions.startTurn(bridgeSessionId, { text: promptText, signal: controller.signal });
+        sessions.registerController(handle.turn.id, controller);
+        const stream = new AcpTurnStream(sessions.events, handle.turn.id, acpSession.cwd, (update) => client.notify(CLIENT_METHODS.session_update, { sessionId: params.sessionId, update }));
+        const turn = await handle.done.finally(async () => {
+          await stream.close();
+          sessions.unregisterController(handle.turn.id);
+        });
         if (turn.state === 'cancelled') return { stopReason: 'cancelled' as const };
-        if (turn.state === 'failed' || turn.state === 'rate_limited') {
-          // Infrastructure/backend failure: surface the error text and use
-          // end_turn with the error message instead of claiming a model refusal.
-          const detail = turn.error ?? (turn.state === 'rate_limited' ? 'Freebuff is rate-limited or at capacity.' : 'The Freebuff backend reported a failure.');
-          const prefix = turn.state === 'rate_limited' ? 'Freebuff rate limit: ' : 'Freebuff backend error: ';
-          await client.notify(CLIENT_METHODS.session_update, { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `${prefix}${detail}` } } }).catch(() => undefined);
-          return { stopReason: 'end_turn' as const };
-        }
-        return { stopReason: 'end_turn' as const };
+        if (turn.state === 'completed') return { stopReason: 'end_turn' as const };
+        failure = turn.state === 'waiting_for_user'
+          ? 'Freebuff did not finish the turn and may be waiting for you. Check Freebuff, then prompt again.'
+          : turn.error ?? 'The Freebuff backend reported a failure.';
       } catch (error) {
-        // Infrastructure failure (never a model refusal).
-        const detail = error instanceof Error ? error.message : 'Freebuff request failed';
-        await client.notify(CLIENT_METHODS.session_update, { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Freebuff bridge error: ${detail}` } } }).catch(() => undefined);
-        return { stopReason: 'end_turn' as const };
+        if (controller.signal.aborted) return { stopReason: 'cancelled' as const };
+        failure = error instanceof Error ? error.message : 'Freebuff request failed';
       } finally {
-        unsubscribe();
-        sessions.unregisterController(handle.turn.id);
+        acpSession.prompts.delete(controller);
       }
+      throw new RequestError(-32603, failure, { details: failure });
     });
 
   const stream = ndJsonStream(Writable.toWeb(process.stdout) as unknown as WritableStream<Uint8Array>, Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>);
@@ -165,8 +156,8 @@ export async function runAcp(): Promise<void> {
   let shutdown: Promise<void> | undefined;
   const cleanup = () => shutdown ??= (async () => {
     for (const session of acpSessions.values()) {
-      session.controller.abort();
-      void turns.cancelTurn(session.bridgeSessionId).catch(() => undefined);
+      abortPrompts(session);
+      if (session.bridgeSessionId) void turns.cancelTurn(session.bridgeSessionId).catch(() => undefined);
     }
     await sessions.dispose();
     connection.close();

@@ -85,7 +85,7 @@ test('acp wire: initialize advertises only implemented capabilities', async () =
   }
 });
 
-test('acp wire: session/new creates a real backend session, and prompt completes at end_turn', async () => {
+test('acp wire: the first prompt creates a real backend session and completes at end_turn', async () => {
   const desktop = await startFakeDesktop({ turnDelayMs: 40 });
   const acp = await startAcp(desktop);
   try {
@@ -95,13 +95,13 @@ test('acp wire: session/new creates a real backend session, and prompt completes
     assert.equal(created?.error, undefined, `session/new failed: ${JSON.stringify(created)} ${acp.stderr()}`);
     const sessionId = created.result.sessionId as string;
     assert.ok(sessionId, 'session/new returned a session id');
-    // A real Desktop thread was created for it (never a bridge-generated id).
-    assert.ok(desktop.threads.size >= 2, `a Desktop thread was created (threads: ${desktop.threads.size})`);
-    assert.equal(desktop.calls.some((c) => c.method === 'POST' && c.path === '/api/threads'), true);
+    assert.equal(desktop.calls.some((c) => c.method === 'POST' && c.path === '/api/threads'), false, 'opening a session starts nothing in Freebuff');
 
     const prompt = await acp.request(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'say hello' }] });
     assert.equal(prompt?.error, undefined, `session/prompt failed: ${JSON.stringify(prompt)} ${acp.stderr()}`);
     assert.equal(prompt.result.stopReason, 'end_turn', 'a completed turn reports end_turn');
+    // A real Desktop thread was created for it (never a bridge-generated id).
+    assert.equal(desktop.calls.some((c) => c.method === 'POST' && c.path === '/api/threads'), true);
     // The prompt was sent to the Desktop on the real action route.
     assert.ok(desktop.calls.some((c) => c.method === 'POST' && /\/api\/thread\/.+\/message$/.test(c.path)));
   } finally {
@@ -129,6 +129,26 @@ test('acp wire: cancel is a notification, completes the prompt as cancelled, and
     const again = await acp.request(4, 'session/new', { cwd: desktop.projectPath, mcpServers: [] });
     assert.equal(again?.error, undefined, `session/new after cancel failed: ${JSON.stringify(again)}`);
     assert.ok(await until(() => true));
+  } finally {
+    await acp.stop();
+    await desktop.close();
+  }
+});
+
+test('acp wire: cancel during the session start stops every prompt that waits for it', async () => {
+  const desktop = await startFakeDesktop({ createDelayMs: 1_000 });
+  const acp = await startAcp(desktop);
+  try {
+    await acp.request(1, 'initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} });
+    const { sessionId } = (await acp.request(2, 'session/new', { cwd: desktop.projectPath, mcpServers: [] })).result;
+    const prompts = [3, 4].map((id) => acp.request(id, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'too late' }] }));
+    assert.ok(await until(() => desktop.calls.some((call) => call.method === 'POST' && call.path === '/api/threads')));
+    acp.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
+    for (const prompt of await Promise.all(prompts)) assert.equal(prompt.result?.stopReason, 'cancelled', JSON.stringify(prompt));
+    assert.equal(desktop.calls.some((call) => call.method === 'POST' && /\/message$/.test(call.path)), false, 'no prompt reached Freebuff');
+
+    const missing = await acp.request(5, 'session/prompt', { sessionId: 'unknown', prompt: [] });
+    assert.equal(missing.error?.message, 'ACP session not found');
   } finally {
     await acp.stop();
     await desktop.close();

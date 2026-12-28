@@ -197,6 +197,7 @@ export class CliBackend implements FreebuffBackend {
           ...(activeConvId ? { threadId: activeConvId } : {}),
           type: 'assistant_message',
           message: redactString(turnEnd.assistantMessage).slice(0, 20_000),
+          metadata: { blockKey: 'stored-result' },
         });
       }
       // Fall back to coarse PTY deltas only when no structured chat events arrived.
